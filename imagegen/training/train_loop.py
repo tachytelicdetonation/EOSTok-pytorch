@@ -165,8 +165,11 @@ def main():
     )
 
     loader = build_loader(cfg.data, train=True, text_cache=train_text_cache)
-    steps_per_epoch = len(loader)
-    total_steps = args.max_steps or cfg.train.epochs * steps_per_epoch
+    # An optimizer step consumes `accum` micro-batches; `step` (and thus
+    # total_steps, warmup, lr schedule, logging) counts OPTIMIZER steps.
+    accum = max(1, cfg.train.grad_accum)
+    opt_steps_per_epoch = max(1, len(loader) // accum)
+    total_steps = args.max_steps or cfg.train.epochs * opt_steps_per_epoch
     warmup_steps = int(cfg.train.warmup_ratio * total_steps)
 
     model = ImageGen(
@@ -230,19 +233,40 @@ def main():
             torch.randperm(len(val_text_cache), generator=g)[:count]
         )
 
+    def amp_ctx():
+        return (
+            torch.autocast(device.type, dtype=dtype)
+            if dtype
+            else contextlib.nullcontext()
+        )
+
     model.train()
-    done = False
     t0 = time.time()
-    while not done:
-        for x, condition in loader:
-            if step >= total_steps:
-                done = True
-                break
+    data_iter = iter(loader)
+    last_x: torch.Tensor | None = None
+    while step < total_steps:
+        lr = cosine_lr(step, total_steps, tc.lr, tc.min_lr, warmup_steps)
+        for group in opt_g.param_groups:
+            group["lr"] = lr
+
+        # --- Generator: accumulate `accum` micro-batches into one optimizer step,
+        # so a 12GB-bound micro batch trains at an `accum`x larger effective batch
+        # (GAN/codebook need this; bs 8 alone mode-collapses the discriminator).
+        opt_g.zero_grad(set_to_none=True)
+        disc_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        m: dict | None = None
+        k = 0
+        for _ in range(accum):
+            try:
+                x, condition = next(data_iter)
+            except StopIteration:
+                data_iter = iter(loader)
+                x, condition = next(data_iter)
             x = x.to(device, non_blocking=True)
+            last_x = x
             # The loader yields list[str] captions or a batched EncodedText; the
-            # model normalizes either on its own, so the loop only needs the batch
-            # size and a stable <=32-row slice for sampling. EncodedText slices via
-            # .take(); a caption list slices directly.
+            # model normalizes either, so we only need the batch size and a stable
+            # <=32-row slice for sampling. EncodedText slices via .take().
             batch_conditions = len(condition)
             if fixed_conditions is None:
                 head = slice(0, min(32, batch_conditions))
@@ -251,82 +275,77 @@ def main():
                     if isinstance(condition, EncodedText)
                     else condition[head]
                 )
-
-            # Condition dropout for CFG: force_empty marks the dropped rows, which
-            # the conditioner collapses to the null token. One mechanism for both
-            # cached EncodedText and live captions.
             condition_drop = (
                 torch.rand(batch_conditions, device=device) < cfg.ar.condition_dropout
             )
-
-            lr = cosine_lr(step, total_steps, tc.lr, tc.min_lr, warmup_steps)
-            for group in opt_g.param_groups:
-                group["lr"] = lr
-
             k = sample_keep_tokens(L, tc.nested_dropout)
-
-            ctx = (
-                torch.autocast(device.type, dtype=dtype)
-                if dtype
-                else contextlib.nullcontext()
-            )
-            with ctx:
+            with amp_ctx():
                 out = model(x, condition, keep_tokens=k, condition_drop=condition_drop)
                 g_loss = adversary.g_term(out.pixels.recon, step)
                 loss, m = criterion(out, x, step, g_loss)
-
-            opt_g.zero_grad(set_to_none=True)
-            loss.backward()
-            if tc.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(
-                    [p for g in opt_g.param_groups for p in g["params"]], tc.grad_clip
-                )
-            opt_g.step()
-            ema.update(model)
-
-            # --- Discriminator step (opposed objective; gate owned by the adversary)
-            d_loss = x.new_zeros(())
+            (loss / accum).backward()
             if adversary.active(step):
-                with ctx:
-                    d_loss = adversary.d_loss(x, out.pixels.recon, step)
-                opt_d.zero_grad(set_to_none=True)
-                d_loss.backward()
-                opt_d.step()
+                disc_inputs.append((x, out.pixels.recon.detach()))
 
-            if step % tc.log_every == 0:
-                ips = (step + 1) * cfg.data.batch_size / (time.time() - t0)
-                print(
-                    f"step {step}/{total_steps} | loss {m['loss'].item():.4f} | "
-                    f"rec_l2 {m['rec_l2'].item():.4f} lpips {m['rec_lp'].item():.4f} | "
-                    f"ntp {m['ntp'].item():.4f} ar_acc {m['ar_acc'].item():.3f} | "
-                    f"apr {m['apr_l2'].item():.4f} | d {d_loss.item():.4f} | "
-                    f"cb_ppl {m['cb_ppl'].item():.1f} cb_use {m['cb_use'].item():.2f} | "
-                    f"k {k} lr {lr:.2e} | {ips:.0f} img/s"
-                )
-
-            if step > 0 and step % tc.sample_every == 0:
-                model.eval()
-                with torch.no_grad():
-                    grid_x = x[:32]
-                    ema_model = cast(ImageGen, ema.shadow)
-                    rec = ema_model.reconstruct(grid_x)
-                    # fixed_conditions is already capped at <=32 rows at every
-                    # assignment, so no re-slice is needed here.
-                    gen = ema_model.generate(fixed_conditions)
-                save_image(
-                    (torch.cat([grid_x, rec]) + 1) / 2,
-                    out_dir / "samples" / f"recon_{step:07d}.png",
-                    nrow=8,
-                )
-                save_image(
-                    (gen + 1) / 2, out_dir / "samples" / f"gen_{step:07d}.png", nrow=8
-                )
-                model.train()
-
-            if step > 0 and step % tc.ckpt_every == 0:
-                torch.save(checkpoint(), out_dir / "last.ckpt")
-
+        # Drop a non-finite optimizer step rather than let one inf micro-batch
+        # (bf16 / GAN spikes) NaN-poison the weights for the rest of the run.
+        params = [p for g in opt_g.param_groups for p in g["params"]]
+        total_norm = torch.nn.utils.clip_grad_norm_(
+            params, tc.grad_clip if tc.grad_clip > 0 else float("inf")
+        )
+        if not bool(torch.isfinite(total_norm)):
+            opt_g.zero_grad(set_to_none=True)
             step += 1
+            continue
+        opt_g.step()
+        ema.update(model)
+
+        # --- Discriminator step, accumulated over the same micro-batches.
+        d_loss_val = 0.0
+        if disc_inputs:
+            opt_d.zero_grad(set_to_none=True)
+            for real, fake in disc_inputs:
+                with amp_ctx():
+                    d_loss = adversary.d_loss(real, fake, step)
+                (d_loss / len(disc_inputs)).backward()
+                d_loss_val += d_loss.item()
+            opt_d.step()
+            d_loss_val /= len(disc_inputs)
+
+        assert m is not None
+        if step % tc.log_every == 0:
+            ips = (step + 1) * accum * cfg.data.batch_size / (time.time() - t0)
+            print(
+                f"step {step}/{total_steps} | loss {m['loss'].item():.4f} | "
+                f"rec_l2 {m['rec_l2'].item():.4f} lpips {m['rec_lp'].item():.4f} | "
+                f"ntp {m['ntp'].item():.4f} ar_acc {m['ar_acc'].item():.3f} | "
+                f"apr {m['apr_l2'].item():.4f} | d {d_loss_val:.4f} | "
+                f"cb_ppl {m['cb_ppl'].item():.1f} cb_use {m['cb_use'].item():.2f} | "
+                f"k {k} lr {lr:.2e} | {ips:.0f} img/s"
+            )
+
+        if step > 0 and step % tc.sample_every == 0:
+            assert last_x is not None and fixed_conditions is not None
+            model.eval()
+            with torch.no_grad():
+                grid_x = last_x[:32]
+                ema_model = cast(ImageGen, ema.shadow)
+                rec = ema_model.reconstruct(grid_x)
+                gen = ema_model.generate(fixed_conditions)
+            save_image(
+                (torch.cat([grid_x, rec]) + 1) / 2,
+                out_dir / "samples" / f"recon_{step:07d}.png",
+                nrow=8,
+            )
+            save_image(
+                (gen + 1) / 2, out_dir / "samples" / f"gen_{step:07d}.png", nrow=8
+            )
+            model.train()
+
+        if step > 0 and step % tc.ckpt_every == 0:
+            torch.save(checkpoint(), out_dir / "last.ckpt")
+
+        step += 1
 
     torch.save(checkpoint(), out_dir / "last.ckpt")
     print(f"[imagegen] done at step {step}; checkpoint -> {out_dir / 'last.ckpt'}")

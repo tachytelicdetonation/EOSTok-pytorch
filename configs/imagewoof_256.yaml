@@ -80,8 +80,8 @@ loss:
   apr_l2: 1.0
   apr_lpips: 1.0         # paper 1.0
   ntp: 0.1
-  disc_start: 2000
-  lpips_enabled: true    # paper trains with LPIPS always; only VFM still off
+  disc_start: 1000       # opt-steps (~3.5 epochs at eff bs32): let structure form before GAN
+  lpips_enabled: true    # paper trains with LPIPS always
 
 train:
   epochs: 20
@@ -93,8 +93,9 @@ train:
   ema_decay: 0.99        # paper 0.9999; lowered for faster sample visibility while diagnosing
   nested_dropout: 0.5
   warmup_ratio: 0.03
+  grad_accum: 4           # effective batch = 8 x 4 = 32 (GAN at bs8 mode-collapses)
   grad_clip: 1.0
-  log_every: 50
-  sample_every: 500       # ~every 3-4 min at bs 64
-  ckpt_every: 1000
+  log_every: 25
+  sample_every: 250       # opt-steps now (each = 4 micro-batches)
+  ckpt_every: 500
   out_dir: runs/imagewoof_256
