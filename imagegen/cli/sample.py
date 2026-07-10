@@ -12,6 +12,7 @@ Bulk generation from prompts:
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import torch
@@ -21,6 +22,34 @@ from ..config import load_config
 from ..models import ImageGen
 from ..training.checkpoint import TEXT_ENCODER_PREFIX, load_checkpoint_state
 from ..training.train_loop import pick_device
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return parsed
+
+
+def _positive_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be at least 0")
+    return parsed
+
+
+def _unit_interval_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or not 0 <= parsed <= 1:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return parsed
 
 
 def load_ema_model(
@@ -64,13 +93,19 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--out", default=None, help="grid PNG path")
     ap.add_argument("--out-dir", default=None, help="directory for bulk per-image PNGs")
-    ap.add_argument("--num", type=int, default=64)
-    ap.add_argument("--batch-size", type=int, default=64)
-    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--num", type=_positive_int, default=64)
+    ap.add_argument("--batch-size", type=_positive_int, default=64)
+    ap.add_argument("--temperature", type=_positive_float, default=1.0)
     ap.add_argument("--cfg", type=float, default=1.0,
                     help="CFG scale s (1.0 = no guidance, as in headline results)")
-    ap.add_argument("--top-k", type=int, default=0, help="top-k code truncation (0 = off)")
-    ap.add_argument("--top-p", type=float, default=0.0, help="nucleus truncation (0 = off)")
+    ap.add_argument(
+        "--top-k", type=_non_negative_int, default=0,
+        help="top-k code truncation (0 = off)",
+    )
+    ap.add_argument(
+        "--top-p", type=_unit_interval_float, default=0.0,
+        help="nucleus truncation (0 = off)",
+    )
     ap.add_argument("--prompt", action="append",
                     help="Caption prompt; repeat for multiple prompts")
     ap.add_argument("--prompts-file", default=None,

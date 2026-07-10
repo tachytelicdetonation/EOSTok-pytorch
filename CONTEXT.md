@@ -36,6 +36,17 @@ optimizer owns its parameters.
 The single source of truth for whether GAN loss is active at a given step. Both
 the generator term and discriminator step consult it.
 
-**Borrowed reference**:
-A module a criterion calls but does not own, held in a tuple so `nn.Module`
-does not register its parameters. The criterion borrows the adversary this way.
+**Objective ownership boundary**:
+The criterion and adversary are sibling modules. The generator optimizer owns
+the model plus the criterion's trainable parameters; the discriminator
+optimizer owns the adversary. The training loop computes `Adversary.g_term`
+and passes that tensor into the criterion, so the criterion never stores or
+registers the adversary.
+
+## Experimental Boundary
+
+**UnifiedStream**:
+The offline Stage-1 prototype in `imagegen/models/unified.py`. It validates a
+shared text/image vocabulary and interleaved next-token objective against a tiny
+AR trunk. It is separate from the supported caption-prefix image model and is
+not wired to production training, sampling, data, or checkpoint paths.

@@ -21,7 +21,7 @@ from torchvision.utils import save_image
 from ..config import load_config
 from ..data import build_dataset, build_loader
 from ..training.train_loop import pick_device
-from .sample import load_ema_model
+from .sample import _positive_int, load_ema_model
 
 
 def _dump(loader, make_batch, out_dir: Path, target: int, progress: bool = False) -> int:
@@ -61,7 +61,7 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--mode", choices=["recon", "gen"], required=True)
-    ap.add_argument("--num", type=int, default=10000)
+    ap.add_argument("--num", type=_positive_int, default=10000)
     ap.add_argument("--cfg", type=float, default=1.0)
     ap.add_argument("--work-dir", default="fid_eval")
     args = ap.parse_args()

@@ -1,4 +1,4 @@
-# 256px imagewoof run on a 12GB GPU (RTX 3060). Baseline (GAN/LPIPS/VFM off).
+# 256px Imagewoof run on a 12GB GPU (RTX 3060). VFM/LPIPS/GAN recipe.
 #
 # CRITICAL: num_latent_tokens must NOT be 32 at 256px. EOSTok paper (2605.00503)
 # Table 5 ablates sequence length at 256x256: L=32 -> rFID 17.50 (mean-color
@@ -11,7 +11,8 @@
 #   - captions are CACHED (Qwen runs once, then is NOT resident in training VRAM)
 #   - patch_size 16 -> 16x16 = 256 patch tokens (keeps attention cost sane; a
 #     patch_size 8 would be 1024 tokens => 16x attention and would blow the card)
-#   - GAN / LPIPS / VFM all OFF (RAM-safe baseline; flip VFM on for run-2)
+#   - DINOv2 VFM, LPIPS, and GAN are all ON; batch size 8 keeps their resident
+#     memory within the 12GB target
 #
 # Run:
 #   python -m imagegen.cli.train --config configs/imagewoof_256.yaml
@@ -95,7 +96,7 @@ train:
   ema_decay: 0.99        # paper 0.9999; lowered for faster sample visibility while diagnosing
   nested_dropout: 0.5
   warmup_ratio: 0.03
-  grad_accum: 4           # effective batch = 8 x 4 = 32 (GAN at bs8 mode-collapses)
+  grad_accum: 4           # optimizer-step effective batch=32; each model forward remains bs8
   grad_clip: 1.0
   log_every: 25
   sample_every: 250       # opt-steps now (each = 4 micro-batches)

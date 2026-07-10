@@ -22,6 +22,13 @@ The default target is 64x64 Imagewoof captions from
 | Hugging Face image-caption data | `imagegen/data/loader.py` |
 | Training loop, EMA, checkpoints, AMP/device helpers | `imagegen/training/` |
 | Train, sample, eval entrypoints | `imagegen/cli/` |
+| Experimental unified text/image stream | `imagegen/models/unified.py` |
+
+The supported training and sampling path is the caption-conditioned image
+model: text is a conditioning prefix and the AR model predicts image codes.
+`UnifiedStream` is a separate, offline Stage-1 prototype for a shared text/image
+vocabulary and interleaved next-token loss. It is not connected to the training
+CLI, sampling CLI, dataset pipeline, checkpoints, or the live Qwen backbone.
 
 ## Caption Conditioning
 
@@ -55,22 +62,20 @@ The default config is `configs/imagewoof_64.yaml`.
 - `loss.gan: 0.0`
 - `loss.lpips_enabled: false`
 
-VFM alignment and GAN/adversary loss remain first-class modules for later
-experiments, but they are disabled in the smoke-friendly default path.
+VFM alignment and GAN/adversary loss are disabled in the smoke-friendly 64px
+path and enabled by `configs/imagewoof_256.yaml`. The shipped adversary is a
+lightweight PatchGAN-style discriminator, not the paper's StyleGAN-T model.
 
 ## Quickstart
 
 ```bash
-uv venv && source .venv/bin/activate
-uv pip install -e .
+uv sync --frozen
 
-uv run python tests/test_smoke.py
-
-python -m imagegen.cli.train \
+uv run --frozen python -m imagegen.cli.train \
   --config configs/imagewoof_64.yaml \
   --max-steps 300
 
-python -m imagegen.cli.sample \
+uv run --frozen python -m imagegen.cli.sample \
   --config configs/imagewoof_64.yaml \
   --ckpt runs/imagewoof_64/last.ckpt \
   --prompt "a terrier dog standing outside" \
@@ -82,6 +87,26 @@ With the default frozen encoder config, training also builds matching train and
 validation caption caches before the model is moved into the main training path.
 Use `--text-cache off` to keep the live encoder in memory, or
 `--rebuild-text-cache` to force cache regeneration after changing text settings.
+
+## Verification
+
+Run the same complete checks as CI from the repository root:
+
+```bash
+uv lock --check
+uv sync --frozen
+uv run --frozen pytest -q
+uv run --frozen pyrefly check
+git diff --check
+```
+
+The smoke and Stage-1 prototype suites also retain direct script entrypoints for
+focused local runs:
+
+```bash
+uv run --frozen python tests/test_smoke.py
+uv run --frozen python tests/test_multimodal.py
+```
 
 ## Research References
 

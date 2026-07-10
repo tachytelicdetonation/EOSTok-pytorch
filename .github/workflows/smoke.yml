@@ -4,14 +4,23 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-      - run: uv sync
-      - run: uv run python tests/test_smoke.py
+      - name: Verify dependency lock
+        run: uv lock --check
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Run complete test suite
+        run: uv run --frozen pytest -q
+      - name: Run type checker
+        run: uv run --frozen pyrefly check
