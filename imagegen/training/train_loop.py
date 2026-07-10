@@ -135,6 +135,18 @@ def build_optimizers(model, criterion, adversary, tc):
     return opt_g, opt_d
 
 
+def validate_training_inputs(loader, grad_accum: int) -> int:
+    """Reject lifecycle inputs that cannot produce an optimizer update."""
+    if grad_accum <= 0:
+        raise ValueError(f"train.grad_accum must be > 0, got {grad_accum}")
+    if len(loader) == 0:
+        raise ValueError(
+            "Training loader produced zero batches; the dataset may be smaller "
+            "than data.batch_size while drop_last=True."
+        )
+    return grad_accum
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -179,7 +191,7 @@ def main():
     loader = build_loader(cfg.data, train=True, text_cache=train_text_cache)
     # An optimizer step consumes `accum` micro-batches; `step` (and thus
     # total_steps, warmup, lr schedule, logging) counts OPTIMIZER steps.
-    accum = max(1, cfg.train.grad_accum)
+    accum = validate_training_inputs(loader, cfg.train.grad_accum)
     opt_steps_per_epoch = max(1, len(loader) // accum)
     total_steps = args.max_steps or cfg.train.epochs * opt_steps_per_epoch
     warmup_steps = int(cfg.train.warmup_ratio * total_steps)

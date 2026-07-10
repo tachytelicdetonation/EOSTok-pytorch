@@ -5,14 +5,19 @@ Run:  python tests/test_training.py
 
 from __future__ import annotations
 
+import os
 import random
+import subprocess
+import sys
 import tempfile
 import warnings
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import yaml
 from torch.utils.data import DataLoader, TensorDataset
 
 from imagegen.config import Config
@@ -27,6 +32,7 @@ from imagegen.training.checkpoint import (
     restore_rng_state,
     start_data_iterator,
 )
+from imagegen.training.train_loop import validate_training_inputs
 
 
 def test_accumulated_entropy_matches_full_effective_batch() -> None:
@@ -296,6 +302,187 @@ def test_legacy_step_loads_without_guessing_old_save_timing() -> None:
     assert any("ambiguous" in str(item.message) for item in seen)
 
 
+def test_training_inputs_reject_empty_loader_and_nonpositive_accumulation() -> None:
+    empty_loader = DataLoader(
+        TensorDataset(torch.empty(0)), batch_size=2, drop_last=True
+    )
+    try:
+        validate_training_inputs(empty_loader, grad_accum=1)
+    except ValueError as exc:
+        assert "zero batches" in str(exc)
+        assert "drop_last" in str(exc)
+    else:
+        raise AssertionError("an empty training loader must fail before training")
+
+    nonempty_loader = DataLoader(TensorDataset(torch.arange(2)), batch_size=1)
+    for grad_accum in (0, -1):
+        try:
+            validate_training_inputs(nonempty_loader, grad_accum=grad_accum)
+        except ValueError as exc:
+            assert "grad_accum" in str(exc)
+            assert "> 0" in str(exc)
+        else:
+            raise AssertionError("non-positive grad_accum must be rejected")
+
+
+def _write_tiny_training_config(path: Path, out_dir: Path) -> None:
+    config = {
+        "run_name": "resume-integration",
+        "seed": 61,
+        "device": "cpu",
+        "amp": "off",
+        "data": {
+            "dataset": "random",
+            "image_size": 8,
+            "channels": 1,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "text": {
+            "model_name": "__tiny__",
+            "max_length": 4,
+            "freeze": True,
+            "save_encoder_state": False,
+            "cache_dataset": False,
+        },
+        "tokenizer": {
+            "patch_size": 4,
+            "hidden_dim": 16,
+            "enc_layers": 1,
+            "dec_layers": 1,
+            "num_heads": 2,
+            "num_latent_tokens": 2,
+            "latent_dim": 4,
+        },
+        "quantizer": {
+            "codebook_size": 8,
+            "temperature": 0.7,
+            "commit_weight": 0.001,
+            "entropy_weight": 0.01,
+        },
+        "ar": {
+            "layers": 1,
+            "hidden_dim": 16,
+            "num_heads": 2,
+            "condition_dropout": 0.5,
+        },
+        "vfm": {"enabled": False},
+        "loss": {
+            "gan": 0.0,
+            "lpips_enabled": False,
+        },
+        "train": {
+            "epochs": 10,
+            "lr": 0.001,
+            "min_lr": 0.001,
+            "ema_decay": 0.9,
+            "nested_dropout": 0.5,
+            "grad_accum": 2,
+            "grad_clip": 1.0,
+            "log_every": 100,
+            "sample_every": 100,
+            "ckpt_every": 100,
+            "out_dir": str(out_dir),
+        },
+    }
+    path.write_text(yaml.safe_dump(config, sort_keys=True))
+
+
+def _run_tiny_training(
+    config: Path, max_steps: int, resume: Path | None = None
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    command = [
+        sys.executable,
+        "-m",
+        "imagegen.cli.train",
+        "--config",
+        str(config),
+        "--max-steps",
+        str(max_steps),
+        "--text-cache",
+        "off",
+    ]
+    if resume is not None:
+        command.extend(["--resume", str(resume)])
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(root)
+    subprocess.run(
+        command,
+        cwd=root,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+
+
+def _assert_nested_state_equal(expected: Any, actual: Any, path: str) -> None:
+    if isinstance(expected, torch.Tensor):
+        if not isinstance(actual, torch.Tensor) or not torch.equal(expected, actual):
+            raise AssertionError(f"training state differs at {path}")
+        return
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict) or set(expected) != set(actual):
+            raise AssertionError(f"training state keys differ at {path}")
+        for key in expected:
+            _assert_nested_state_equal(expected[key], actual[key], f"{path}.{key}")
+        return
+    if isinstance(expected, (list, tuple)):
+        if not isinstance(actual, type(expected)) or len(expected) != len(actual):
+            raise AssertionError(f"training state sequence differs at {path}")
+        for index, (expected_item, actual_item) in enumerate(zip(expected, actual)):
+            _assert_nested_state_equal(
+                expected_item, actual_item, f"{path}[{index}]"
+            )
+        return
+    if expected != actual:
+        raise AssertionError(
+            f"training state differs at {path}: {expected!r} != {actual!r}"
+        )
+
+
+def test_interrupted_training_matches_uninterrupted_training() -> None:
+    """The real trainer resumes without repeating work or restarting RNG/data."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        full_out = root / "full"
+        resumed_out = root / "resumed"
+        full_config = root / "full.yaml"
+        resumed_config = root / "resumed.yaml"
+        _write_tiny_training_config(full_config, full_out)
+        _write_tiny_training_config(resumed_config, resumed_out)
+
+        _run_tiny_training(full_config, max_steps=4)
+        _run_tiny_training(resumed_config, max_steps=2)
+        resume_checkpoint = resumed_out / "last.ckpt"
+        _run_tiny_training(
+            resumed_config, max_steps=4, resume=resume_checkpoint
+        )
+
+        full = torch.load(
+            full_out / "last.ckpt", map_location="cpu", weights_only=True
+        )
+        resumed = torch.load(
+            resume_checkpoint, map_location="cpu", weights_only=True
+        )
+
+    assert full["step"] == 4, "uninterrupted run did not finish four updates"
+    assert resumed["step"] == 4, "resume repeated or skipped an optimizer step"
+    for key in (
+        "model",
+        "ema",
+        "opt_g",
+        "opt_d",
+        "criterion",
+        "adversary",
+        "data",
+        "rng",
+    ):
+        _assert_nested_state_equal(full[key], resumed[key], key)
+
+
 if __name__ == "__main__":
     test_accumulated_entropy_matches_full_effective_batch()
     test_single_micro_batch_keeps_the_original_entropy_formula()
@@ -305,4 +492,6 @@ if __name__ == "__main__":
     test_rng_and_data_cursor_round_trip()
     test_multi_worker_cursor_reconstruction_is_deterministic()
     test_legacy_step_loads_without_guessing_old_save_timing()
+    test_training_inputs_reject_empty_loader_and_nonpositive_accumulation()
+    test_interrupted_training_matches_uninterrupted_training()
     print("training lifecycle tests passed")
