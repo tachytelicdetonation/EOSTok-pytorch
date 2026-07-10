@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import get_type_hints
@@ -143,7 +145,145 @@ def _build(cls, d: dict):
     return cls(**kwargs)
 
 
+def _require_commit_sha(value: str | None, field_name: str):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-fA-F]{40}", value) is None:
+        raise ValueError(
+            f"{field_name} must be a full 40-character commit SHA when "
+            "text.cache_dataset is enabled. Pin the external artifact to its "
+            "resolved commit instead of a mutable branch or tag."
+        )
+
+
+def _require_int_at_least(value: object, field_name: str, minimum: int):
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        if minimum == 1:
+            requirement = "a positive integer"
+        elif minimum == 0:
+            requirement = "a nonnegative integer"
+        else:
+            requirement = f"an integer of at least {minimum}"
+        raise ValueError(f"{field_name} must be {requirement}")
+
+
+def _finite_number(value: object, field_name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{field_name} must be a finite number")
+    return float(value)
+
+
+def _require_positive_number(value: object, field_name: str):
+    if _finite_number(value, field_name) <= 0:
+        raise ValueError(f"{field_name} must be greater than 0")
+
+
+def _require_nonnegative_number(value: object, field_name: str):
+    if _finite_number(value, field_name) < 0:
+        raise ValueError(f"{field_name} must be greater than or equal to 0")
+
+
+def _require_probability(value: object, field_name: str):
+    numeric = _finite_number(value, field_name)
+    if not 0 <= numeric <= 1:
+        raise ValueError(f"{field_name} must be between 0 and 1 inclusive")
+
+
+def _require_decay(value: object, field_name: str):
+    numeric = _finite_number(value, field_name)
+    if not 0 <= numeric < 1:
+        raise ValueError(f"{field_name} must be at least 0 and less than 1")
+
+
+def _validate(cfg: Config) -> Config:
+    for value, field_name in (
+        (cfg.data.image_size, "data.image_size"),
+        (cfg.data.channels, "data.channels"),
+        (cfg.data.batch_size, "data.batch_size"),
+        (cfg.text.max_length, "text.max_length"),
+        (cfg.text.cache_batch_size, "text.cache_batch_size"),
+    ):
+        _require_int_at_least(value, field_name, 1)
+    _require_int_at_least(cfg.data.num_workers, "data.num_workers", 0)
+
+    for value, field_name in (
+        (cfg.tokenizer.patch_size, "tokenizer.patch_size"),
+        (cfg.tokenizer.hidden_dim, "tokenizer.hidden_dim"),
+        (cfg.tokenizer.enc_layers, "tokenizer.enc_layers"),
+        (cfg.tokenizer.dec_layers, "tokenizer.dec_layers"),
+        (cfg.tokenizer.num_heads, "tokenizer.num_heads"),
+        (cfg.tokenizer.num_latent_tokens, "tokenizer.num_latent_tokens"),
+        (cfg.tokenizer.latent_dim, "tokenizer.latent_dim"),
+        (cfg.ar.layers, "ar.layers"),
+        (cfg.ar.hidden_dim, "ar.hidden_dim"),
+        (cfg.ar.num_heads, "ar.num_heads"),
+    ):
+        _require_int_at_least(value, field_name, 1)
+    if cfg.data.image_size % cfg.tokenizer.patch_size != 0:
+        raise ValueError(
+            "data.image_size must be divisible by tokenizer.patch_size"
+        )
+    if cfg.tokenizer.hidden_dim % cfg.tokenizer.num_heads != 0:
+        raise ValueError(
+            "tokenizer.hidden_dim must be divisible by tokenizer.num_heads"
+        )
+    if cfg.ar.hidden_dim % cfg.ar.num_heads != 0:
+        raise ValueError("ar.hidden_dim must be divisible by ar.num_heads")
+
+    _require_int_at_least(
+        cfg.quantizer.codebook_size, "quantizer.codebook_size", 1
+    )
+    _require_positive_number(
+        cfg.quantizer.temperature, "quantizer.temperature"
+    )
+    for value, field_name in (
+        (cfg.ar.condition_dropout, "ar.condition_dropout"),
+        (cfg.train.nested_dropout, "train.nested_dropout"),
+        (cfg.train.warmup_ratio, "train.warmup_ratio"),
+    ):
+        _require_probability(value, field_name)
+
+    for value, field_name in (
+        (cfg.train.epochs, "train.epochs"),
+        (cfg.train.grad_accum, "train.grad_accum"),
+        (cfg.train.log_every, "train.log_every"),
+        (cfg.train.sample_every, "train.sample_every"),
+        (cfg.train.ckpt_every, "train.ckpt_every"),
+    ):
+        _require_int_at_least(value, field_name, 1)
+    _require_positive_number(cfg.train.lr, "train.lr")
+    _require_nonnegative_number(cfg.train.min_lr, "train.min_lr")
+    _require_positive_number(cfg.train.disc_lr, "train.disc_lr")
+    if cfg.train.min_lr > cfg.train.lr:
+        raise ValueError("train.min_lr must not exceed train.lr")
+    for value, field_name in (
+        (cfg.train.beta1, "train.beta1"),
+        (cfg.train.beta2_tokenizer, "train.beta2_tokenizer"),
+        (cfg.train.beta2_ar, "train.beta2_ar"),
+        (cfg.train.ema_decay, "train.ema_decay"),
+    ):
+        _require_decay(value, field_name)
+    _require_nonnegative_number(cfg.train.grad_clip, "train.grad_clip")
+
+    if cfg.vfm.enabled:
+        _require_int_at_least(
+            cfg.vfm.decoder_align_layer, "vfm.decoder_align_layer", 0
+        )
+        if cfg.vfm.decoder_align_layer >= cfg.tokenizer.dec_layers:
+            raise ValueError(
+                "vfm.decoder_align_layer must be less than tokenizer.dec_layers"
+            )
+
+    if cfg.text.cache_dataset and cfg.text.model_name != "__tiny__":
+        _require_commit_sha(cfg.text.revision, "text.revision")
+        if cfg.data.dataset == "hf_image_caption":
+            _require_commit_sha(cfg.data.revision, "data.revision")
+    return cfg
+
+
 def load_config(path: str | Path) -> Config:
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
-    return _build(Config, raw)
+    return _validate(_build(Config, raw))

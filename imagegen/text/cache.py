@@ -99,16 +99,74 @@ def _metadata_matches(actual: dict, expected: dict) -> bool:
     return all(actual.get(key) == value for key, value in expected.items())
 
 
-def load_caption_cache(path: str | Path, expected_metadata: dict | None = None) -> CaptionFeatureCache:
+def _validate_payload(
+    payload: object, path: Path
+) -> tuple[dict, list[str], torch.Tensor, torch.Tensor]:
+    def invalid(reason: str) -> ValueError:
+        return ValueError(f"Invalid text cache {path}: {reason}")
+
+    if not isinstance(payload, dict):
+        raise invalid("payload must be a dictionary")
+    required = {"metadata", "captions", "hidden", "mask"}
+    missing = sorted(required.difference(payload))
+    if missing:
+        raise invalid(f"missing required fields: {', '.join(missing)}")
+
+    metadata = payload["metadata"]
+    captions = payload["captions"]
+    hidden = payload["hidden"]
+    mask = payload["mask"]
+    if not isinstance(metadata, dict) or not all(
+        isinstance(key, str) for key in metadata
+    ):
+        raise invalid("metadata must be a dictionary with string keys")
+    if not isinstance(captions, list) or not all(
+        isinstance(caption, str) for caption in captions
+    ):
+        raise invalid("captions must be a list of strings")
+    if (
+        not torch.is_tensor(hidden)
+        or not hidden.is_floating_point()
+        or hidden.ndim != 3
+    ):
+        raise invalid("hidden must be a floating-point tensor with shape (B, L, D)")
+    if not torch.is_tensor(mask) or mask.dtype != torch.bool or mask.ndim != 2:
+        raise invalid("mask must be a boolean tensor with shape (B, L)")
+    if tuple(mask.shape) != tuple(hidden.shape[:2]):
+        raise invalid("mask shape must match the first two hidden dimensions")
+    if len(captions) != hidden.shape[0]:
+        raise invalid("caption count must match the hidden batch dimension")
+    return metadata, captions, hidden, mask
+
+
+def load_caption_cache(
+    path: str | Path, expected_metadata: dict | None = None
+) -> CaptionFeatureCache:
     path = Path(path)
-    payload = torch.load(path, map_location="cpu")
-    metadata = dict(payload["metadata"])
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    metadata, captions, hidden, mask = _validate_payload(payload, path)
     if expected_metadata is not None and not _metadata_matches(metadata, expected_metadata):
         raise ValueError(f"Text cache metadata does not match current config: {path}")
+    configured_revision = (
+        None
+        if expected_metadata is None
+        else expected_metadata.get("text_revision")
+    )
+    resolved_commit = metadata.get("encoder_commit")
+    if (
+        configured_revision is not None
+        and resolved_commit is not None
+        and resolved_commit != configured_revision
+    ):
+        raise ValueError(
+            f"Text cache {path} was produced by an encoder commit that does not "
+            "match text.revision. Rebuild it with --rebuild-text-cache (or "
+            "delete the cache file)."
+        )
     return CaptionFeatureCache(
-        hidden=payload["hidden"],
-        mask=payload["mask"].to(dtype=torch.bool),
-        captions=list(payload.get("captions", [])),
+        hidden=hidden,
+        mask=mask,
+        captions=captions,
         metadata=metadata,
         path=path,
     )

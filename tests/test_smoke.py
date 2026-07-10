@@ -277,6 +277,8 @@ def test_reconstruct():
 def test_imagewoof_config_defaults():
     cfg = load_config("configs/imagewoof_64.yaml")
     assert cfg.text.model_name == "Qwen/Qwen3.5-0.8B"
+    assert cfg.text.revision == "2fc06364715b967f1860aea9cf38778875588b17"
+    assert cfg.data.revision == "d66fc7c245b81d11e525459b538e5929b9c383a7"
     assert cfg.text.freeze is True
     assert cfg.text.save_encoder_state is False
     assert cfg.text.cache_dataset is True

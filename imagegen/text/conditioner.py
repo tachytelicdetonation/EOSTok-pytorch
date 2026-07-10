@@ -311,28 +311,39 @@ class TextConditioner(nn.Module):
     def _encode_hidden(
         self, input_ids: torch.Tensor, mask: torch.Tensor
     ) -> torch.Tensor:
-        kwargs = {
+        base_kwargs = {
             "input_ids": input_ids,
             "attention_mask": mask.to(dtype=torch.long),
-            "output_hidden_states": True,
             "return_dict": True,
         }
         encoder = self.encoder
         assert encoder is not None
-        # Some encoders accept use_cache (and warn without it), others reject the
-        # kwarg; a forward dwarfs the retry, so just try-with then fall back.
-        try:
-            output = encoder(**kwargs, use_cache=False)
-        except TypeError:
-            output = encoder(**kwargs)
+
+        def forward(*, output_hidden_states: bool = False):
+            kwargs = dict(base_kwargs)
+            if output_hidden_states:
+                kwargs["output_hidden_states"] = True
+            # Some encoders accept use_cache (and warn without it), others reject
+            # the kwarg; a forward dwarfs the retry, so try-with then fall back.
+            try:
+                return encoder(**kwargs, use_cache=False)
+            except TypeError:
+                return encoder(**kwargs)
+
+        output = forward()
 
         if (
             hasattr(output, "last_hidden_state")
             and output.last_hidden_state is not None
         ):
             return output.last_hidden_state
-        if hasattr(output, "hidden_states") and output.hidden_states:
-            return output.hidden_states[-1]
+
+        # AutoModel's contract includes last_hidden_state. Keep one deliberate
+        # compatibility fallback for unusual third-party implementations, but do
+        # not pay the memory cost of every layer on the normal path.
+        fallback = forward(output_hidden_states=True)
+        if hasattr(fallback, "hidden_states") and fallback.hidden_states:
+            return fallback.hidden_states[-1]
         raise RuntimeError("Text encoder output does not include hidden states")
 
     def _encode_captions(self, captions: Captions, device: torch.device) -> EncodedText:

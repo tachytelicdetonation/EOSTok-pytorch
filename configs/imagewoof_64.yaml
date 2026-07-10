@@ -13,6 +13,7 @@ data:
   dataset: hf_image_caption
   hf_name: tachytelicdetonation/imagewoof-gemma4-31b-captions-multires
   hf_config: 160px
+  revision: d66fc7c245b81d11e525459b538e5929b9c383a7
   train_split: train
   val_split: validation
   image_column: image
@@ -24,6 +25,7 @@ data:
 
 text:
   model_name: Qwen/Qwen3.5-0.8B
+  revision: 2fc06364715b967f1860aea9cf38778875588b17
   max_length: 128
   freeze: true
   trust_remote_code: false

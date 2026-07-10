@@ -21,6 +21,7 @@ import torch.nn.functional as F
 # ImageNet normalization used by DINOv2.
 _MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 _STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+DINOV2_REPO_REF = "facebookresearch/dinov2:7764ea0f912e53c92e82eb78a2a1631e92725fc8"
 
 
 class MlpProjector(nn.Module):
@@ -52,7 +53,7 @@ class VFMAligner(nn.Module):
         self.tokenizer_grid = tokenizer_grid
         # cast: hub.load is typed -> object, which would narrow self.vfm here and
         # mask its dynamic DINOv2 attributes; Any is the honest boundary type.
-        self.vfm = cast(Any, torch.hub.load("facebookresearch/dinov2", model_name))
+        self.vfm = cast(Any, torch.hub.load(DINOV2_REPO_REF, model_name))
         self.vfm.eval()
         for p in self.vfm.parameters():
             p.requires_grad_(False)
