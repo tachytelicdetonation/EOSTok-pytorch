@@ -27,7 +27,29 @@ class IBQQuantizer(nn.Module):
         self.temperature = temperature
         self.codebook = nn.Parameter(torch.randn(codebook_size, latent_dim) * 0.02)
 
-    def forward(self, z: torch.Tensor):
+    def _assignment_probabilities(self, z: torch.Tensor) -> torch.Tensor:
+        z_n = F.normalize(z.float(), dim=-1)
+        c_n = F.normalize(self.codebook.float(), dim=-1)
+        logits = torch.einsum("bld,kd->blk", z_n, c_n) / self.temperature
+        return logits.softmax(dim=-1)
+
+    @torch.no_grad()
+    def assignment_statistics(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """Return sufficient statistics for effective-batch code usage.
+
+        The probability sum and token count let callers combine unequal
+        micro-batches without retaining any forward graph.
+        """
+        with torch.autocast(z.device.type, enabled=False):
+            p = self._assignment_probabilities(z)
+            flat = p.reshape(-1, self.codebook_size)
+            return flat.sum(0), flat.shape[0]
+
+    def forward(
+        self,
+        z: torch.Tensor,
+        batch_assignment_mean: torch.Tensor | None = None,
+    ):
         """z: (B, L, d). Returns dict with z_q, soft one-hot ind, indices, reg
         losses, and codebook-health diagnostics (perplexity, usage)."""
         out_dtype = z.dtype
@@ -51,12 +73,39 @@ class IBQQuantizer(nn.Module):
             flat = p.reshape(-1, self.codebook_size)
             per_sample_entropy = -(flat * (flat + eps).log()).sum(-1).mean()
             avg_p = flat.mean(0)
-            codebook_entropy = -(avg_p * (avg_p + eps).log()).sum()
-            entropy_loss = per_sample_entropy - codebook_entropy
+            if batch_assignment_mean is None:
+                entropy_mean = avg_p
+                negative_codebook_entropy = (
+                    entropy_mean * (entropy_mean + eps).log()
+                ).sum()
+            else:
+                if batch_assignment_mean.shape != (self.codebook_size,):
+                    raise ValueError(
+                        "batch_assignment_mean must have shape "
+                        f"({self.codebook_size},), got {tuple(batch_assignment_mean.shape)}"
+                    )
+                # Linearize -H(mean(p)) at the detached effective-batch mean.
+                # Its value and first derivative exactly match one full-batch
+                # reduction, while each micro-batch can release its graph after
+                # backward. Weight micro losses by their token counts.
+                entropy_mean = batch_assignment_mean.detach().to(avg_p)
+                negative_codebook_entropy = (
+                    entropy_mean * (entropy_mean + eps).log()
+                ).sum()
+                slope = (entropy_mean + eps).log() + entropy_mean / (
+                    entropy_mean + eps
+                )
+                negative_codebook_entropy = negative_codebook_entropy + (
+                    slope * (avg_p - entropy_mean)
+                ).sum()
+            entropy_loss = per_sample_entropy + negative_codebook_entropy
 
             # Collapse alarm (no grad): effective #codes used (perplexity) and
             # the fraction of the codebook touched this batch.
             with torch.no_grad():
+                codebook_entropy = -(
+                    entropy_mean * (entropy_mean + eps).log()
+                ).sum()
                 perplexity = codebook_entropy.exp()
                 usage = z.new_tensor(indices.unique().numel() / self.codebook_size)
 

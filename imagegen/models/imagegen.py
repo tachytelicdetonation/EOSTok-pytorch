@@ -101,11 +101,12 @@ class ImageGen(nn.Module):
         condition: Condition,
         keep_tokens: int | None = None,
         condition_drop: torch.Tensor | None = None,
+        batch_assignment_mean: torch.Tensor | None = None,
     ) -> ImageGenOutput:
         """Joint training forward. keep_tokens k (nested dropout) truncates the
         latent sequence fed to the decoder; NTP always uses the full sequence."""
         z, h_enc = self.encoder(x)
-        quant = self.quantizer(z)
+        quant = self.quantizer(z, batch_assignment_mean=batch_assignment_mean)
         z_q, ind, indices = quant["z_q"], quant["ind"], quant["indices"]
 
         # --- NTP: AR model on soft embeddings, gradients reach encoder+codebook
@@ -141,6 +142,12 @@ class ImageGen(nn.Module):
                 codebook_usage=quant["usage"],
             ),
         )
+
+    @torch.no_grad()
+    def assignment_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """Sufficient code-assignment stats for exact micro-batch accumulation."""
+        z, _ = self.encoder(x)
+        return self.quantizer.assignment_statistics(z)
 
     @torch.no_grad()
     def reconstruct(self, x: torch.Tensor) -> torch.Tensor:

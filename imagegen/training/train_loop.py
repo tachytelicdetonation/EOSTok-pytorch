@@ -27,7 +27,18 @@ from ..data import build_loader
 from ..models import ImageGen
 from ..objectives import Adversary, ImageGenCriterion
 from ..text import EncodedText, ensure_caption_cache
-from .checkpoint import checkpoint_state_dict, load_checkpoint_state
+from .checkpoint import (
+    atomic_torch_save,
+    capture_training_metadata,
+    checkpoint_state_dict,
+    criterion_checkpoint_state_dict,
+    load_checkpoint_state,
+    load_criterion_checkpoint_state,
+    load_training_metadata,
+    restore_data_iterator,
+    restore_rng_state,
+    start_data_iterator,
+)
 from .ema import EMA
 
 
@@ -164,6 +175,7 @@ def main():
         cfg, args, device
     )
 
+    loader_generator = torch.Generator().manual_seed(cfg.seed)
     loader = build_loader(cfg.data, train=True, text_cache=train_text_cache)
     # An optimizer step consumes `accum` micro-batches; `step` (and thus
     # total_steps, warmup, lr schedule, logging) counts OPTIMIZER steps.
@@ -201,28 +213,47 @@ def main():
         load_checkpoint_state(ema_shadow, checkpoint_state_dict(model, cfg), cfg)
     ema = EMA(model, tc.ema_decay, shadow=ema_shadow)
 
+    step = 0
+    epoch = 0
+    batch_in_epoch = 0
+    epoch_generator_state = loader_generator.get_state().clone()
+
     def checkpoint() -> dict:
-        return {
+        payload = {
             "model": checkpoint_state_dict(model, cfg),
             "adversary": adversary.state_dict(),
-            "criterion": criterion.state_dict(),
+            "criterion": criterion_checkpoint_state_dict(criterion),
             "ema": checkpoint_state_dict(ema.shadow, cfg),
             "opt_g": opt_g.state_dict(),
             "opt_d": opt_d.state_dict(),
-            "step": step,
         }
+        payload.update(
+            capture_training_metadata(
+                next_step=step,
+                cfg=cfg,
+                loader_generator=loader_generator,
+                epoch=epoch,
+                batch_in_epoch=batch_in_epoch,
+                epoch_generator_state=epoch_generator_state,
+            )
+        )
+        return payload
 
-    step = 0
+    resume_metadata = None
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device, weights_only=True)
         load_checkpoint_state(model, ckpt["model"], cfg)
         adversary.load_state_dict(ckpt["adversary"])
-        criterion.load_state_dict(ckpt["criterion"])
+        load_criterion_checkpoint_state(criterion, ckpt["criterion"])
         load_checkpoint_state(ema.shadow, ckpt["ema"], cfg)
         opt_g.load_state_dict(ckpt["opt_g"])
         opt_d.load_state_dict(ckpt["opt_d"])
-        step = ckpt["step"]
-        print(f"[imagegen] resumed from {args.resume} at step {step}")
+        resume_metadata = load_training_metadata(ckpt, cfg)
+        step = resume_metadata.next_step
+        print(
+            f"[imagegen] resumed from {args.resume} at next step {step}"
+            + (" (legacy semantics)" if resume_metadata.legacy else "")
+        )
 
     L = cfg.tokenizer.num_latent_tokens
     fixed_conditions = None
@@ -242,7 +273,36 @@ def main():
 
     model.train()
     t0 = time.time()
-    data_iter = iter(loader)
+    if resume_metadata is not None and resume_metadata.data is not None:
+        epoch = int(resume_metadata.data["epoch"])
+        batch_in_epoch = int(resume_metadata.data["batch_in_epoch"])
+        epoch_generator_state = resume_metadata.data[
+            "epoch_generator_state"
+        ].clone()
+        data_iter = restore_data_iterator(
+            loader, loader_generator, resume_metadata.data
+        )
+        assert resume_metadata.rng is not None
+        restore_rng_state(resume_metadata.rng)
+    else:
+        data_iter, epoch_generator_state = start_data_iterator(
+            loader, loader_generator
+        )
+
+    def next_training_batch():
+        nonlocal data_iter, epoch, batch_in_epoch, epoch_generator_state
+        try:
+            batch = next(data_iter)
+        except StopIteration:
+            epoch += 1
+            batch_in_epoch = 0
+            data_iter, epoch_generator_state = start_data_iterator(
+                loader, loader_generator
+            )
+            batch = next(data_iter)
+        batch_in_epoch += 1
+        return batch
+
     last_x: torch.Tensor | None = None
     while step < total_steps:
         lr = cosine_lr(step, total_steps, tc.lr, tc.min_lr, warmup_steps)
@@ -256,12 +316,9 @@ def main():
         disc_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
         m: dict | None = None
         k = 0
+        micro_batches = []
         for _ in range(accum):
-            try:
-                x, condition = next(data_iter)
-            except StopIteration:
-                data_iter = iter(loader)
-                x, condition = next(data_iter)
+            x, condition = next_training_batch()
             x = x.to(device, non_blocking=True)
             last_x = x
             # The loader yields list[str] captions or a batched EncodedText; the
@@ -279,11 +336,43 @@ def main():
                 torch.rand(batch_conditions, device=device) < cfg.ar.condition_dropout
             )
             k = sample_keep_tokens(L, tc.nested_dropout)
+            micro_batches.append((x, condition, condition_drop, k))
+
+        effective_examples = sum(x.shape[0] for x, _, _, _ in micro_batches)
+        if effective_examples <= 0:
+            raise RuntimeError("Gradient accumulation received an empty effective batch")
+
+        batch_assignment_mean = None
+        if accum > 1:
+            assignment_sum = torch.zeros(
+                cfg.quantizer.codebook_size, device=device, dtype=torch.float32
+            )
+            assignment_count = 0
+            with torch.no_grad():
+                for x, _, _, _ in micro_batches:
+                    with amp_ctx():
+                        micro_sum, micro_count = model.assignment_statistics(x)
+                    if micro_count <= 0:
+                        raise RuntimeError("Quantizer returned an empty micro-batch")
+                    assignment_sum.add_(micro_sum)
+                    assignment_count += micro_count
+            if assignment_count <= 0:
+                raise RuntimeError("Quantizer returned an empty effective batch")
+            batch_assignment_mean = assignment_sum / assignment_count
+
+        for x, condition, condition_drop, k in micro_batches:
+            micro_weight = x.shape[0] / effective_examples
             with amp_ctx():
-                out = model(x, condition, keep_tokens=k, condition_drop=condition_drop)
+                out = model(
+                    x,
+                    condition,
+                    keep_tokens=k,
+                    condition_drop=condition_drop,
+                    batch_assignment_mean=batch_assignment_mean,
+                )
                 g_loss = adversary.g_term(out.pixels.recon, step)
                 loss, m = criterion(out, x, step, g_loss)
-            (loss / accum).backward()
+            (loss * micro_weight).backward()
             if adversary.active(step):
                 disc_inputs.append((x, out.pixels.recon.detach()))
 
@@ -304,17 +393,19 @@ def main():
         d_loss_val = 0.0
         if disc_inputs:
             opt_d.zero_grad(set_to_none=True)
+            disc_examples = sum(real.shape[0] for real, _ in disc_inputs)
             for real, fake in disc_inputs:
+                micro_weight = real.shape[0] / disc_examples
                 with amp_ctx():
                     d_loss = adversary.d_loss(real, fake, step)
-                (d_loss / len(disc_inputs)).backward()
-                d_loss_val += d_loss.item()
+                (d_loss * micro_weight).backward()
+                d_loss_val += d_loss.item() * micro_weight
             opt_d.step()
-            d_loss_val /= len(disc_inputs)
 
+        step += 1
         assert m is not None
         if step % tc.log_every == 0:
-            ips = (step + 1) * accum * cfg.data.batch_size / (time.time() - t0)
+            ips = step * accum * cfg.data.batch_size / (time.time() - t0)
             print(
                 f"step {step}/{total_steps} | loss {m['loss'].item():.4f} | "
                 f"rec_l2 {m['rec_l2'].item():.4f} lpips {m['rec_lp'].item():.4f} | "
@@ -343,11 +434,9 @@ def main():
             model.train()
 
         if step > 0 and step % tc.ckpt_every == 0:
-            torch.save(checkpoint(), out_dir / "last.ckpt")
+            atomic_torch_save(checkpoint(), out_dir / "last.ckpt")
 
-        step += 1
-
-    torch.save(checkpoint(), out_dir / "last.ckpt")
+    atomic_torch_save(checkpoint(), out_dir / "last.ckpt")
     print(f"[imagegen] done at step {step}; checkpoint -> {out_dir / 'last.ckpt'}")
 
 
