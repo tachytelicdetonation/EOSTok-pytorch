@@ -55,7 +55,9 @@ class TokenizerConfig:
 
 @dataclass
 class QuantizerConfig:
+    kind: str = "ibq"  # ibq | fsq
     codebook_size: int = 512  # K
+    fsq_levels: list[int] = field(default_factory=lambda: [4, 4, 4, 4, 4])
     temperature: float = 1.0
     commit_weight: float = 1.0e-3  # lambda_reg
     entropy_weight: float = 0.01
@@ -198,6 +200,17 @@ def _require_decay(value: object, field_name: str):
 
 
 def _validate(cfg: Config) -> Config:
+    _require_int_at_least(cfg.seed, "seed", 0)
+    if cfg.device not in {"auto", "cpu", "cuda", "mps"}:
+        raise ValueError("device must be one of: auto, cpu, cuda, mps")
+    if cfg.amp not in {"auto", "bf16", "off"}:
+        raise ValueError("amp must be one of: auto, bf16, off")
+    if cfg.data.dataset not in {"hf_image_caption", "random"}:
+        raise ValueError("data.dataset must be 'hf_image_caption' or 'random'")
+    if cfg.text.cache_dtype not in {"float16", "bfloat16", "float32"}:
+        raise ValueError(
+            "text.cache_dtype must be one of: float16, bfloat16, float32"
+        )
     for value, field_name in (
         (cfg.data.image_size, "data.image_size"),
         (cfg.data.channels, "data.channels"),
@@ -207,6 +220,8 @@ def _validate(cfg: Config) -> Config:
     ):
         _require_int_at_least(value, field_name, 1)
     _require_int_at_least(cfg.data.num_workers, "data.num_workers", 0)
+    if cfg.data.channels not in {1, 3}:
+        raise ValueError("data.channels must be 1 or 3")
 
     for value, field_name in (
         (cfg.tokenizer.patch_size, "tokenizer.patch_size"),
@@ -235,9 +250,27 @@ def _validate(cfg: Config) -> Config:
     _require_int_at_least(
         cfg.quantizer.codebook_size, "quantizer.codebook_size", 1
     )
+    if cfg.quantizer.kind not in {"ibq", "fsq"}:
+        raise ValueError("quantizer.kind must be 'ibq' or 'fsq'")
+    if cfg.quantizer.kind == "fsq":
+        if not cfg.quantizer.fsq_levels:
+            raise ValueError("quantizer.fsq_levels must not be empty")
+        for index, level in enumerate(cfg.quantizer.fsq_levels):
+            _require_int_at_least(level, f"quantizer.fsq_levels[{index}]", 2)
+        expected_size = math.prod(cfg.quantizer.fsq_levels)
+        if cfg.quantizer.codebook_size != expected_size:
+            raise ValueError(
+                "quantizer.codebook_size must equal the product of "
+                f"quantizer.fsq_levels ({expected_size}) for FSQ"
+            )
     _require_positive_number(
         cfg.quantizer.temperature, "quantizer.temperature"
     )
+    for value, field_name in (
+        (cfg.quantizer.commit_weight, "quantizer.commit_weight"),
+        (cfg.quantizer.entropy_weight, "quantizer.entropy_weight"),
+    ):
+        _require_nonnegative_number(value, field_name)
     for value, field_name in (
         (cfg.ar.condition_dropout, "ar.condition_dropout"),
         (cfg.train.nested_dropout, "train.nested_dropout"),
@@ -266,6 +299,19 @@ def _validate(cfg: Config) -> Config:
     ):
         _require_decay(value, field_name)
     _require_nonnegative_number(cfg.train.grad_clip, "train.grad_clip")
+
+    _require_int_at_least(cfg.loss.disc_start, "loss.disc_start", 0)
+    for value, field_name in (
+        (cfg.loss.recon_l2, "loss.recon_l2"),
+        (cfg.loss.recon_lpips, "loss.recon_lpips"),
+        (cfg.loss.gan, "loss.gan"),
+        (cfg.loss.lecam, "loss.lecam"),
+        (cfg.loss.apr_l2, "loss.apr_l2"),
+        (cfg.loss.apr_lpips, "loss.apr_lpips"),
+        (cfg.loss.ntp, "loss.ntp"),
+        (cfg.vfm.weight, "vfm.weight"),
+    ):
+        _require_nonnegative_number(value, field_name)
 
     if cfg.vfm.enabled:
         _require_int_at_least(

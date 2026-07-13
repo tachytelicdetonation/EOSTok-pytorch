@@ -38,7 +38,11 @@ def _minimal_valid_config() -> dict[str, dict[str, object]]:
     }
 
 
-def _assert_semantic_config_error(section: str, field: str, value: object):
+def _assert_semantic_config_error(
+    section: str,
+    field: str,
+    value: object,
+) -> None:
     raw = _minimal_valid_config()
     raw.setdefault(section, {})[field] = value
     try:
@@ -47,6 +51,17 @@ def _assert_semantic_config_error(section: str, field: str, value: object):
         assert f"{section}.{field}" in str(exc)
     else:
         raise AssertionError(f"invalid {section}.{field}={value!r} should be rejected")
+
+
+def _assert_top_level_config_error(field: str, value: object) -> None:
+    raw: dict[str, object] = dict(_minimal_valid_config())
+    raw[field] = value  # pyrefly: ignore[bad-assignment]
+    try:
+        _load_yaml(raw)
+    except ValueError as exc:
+        assert field in str(exc)
+    else:
+        raise AssertionError(f"invalid {field}={value!r} should be rejected")
 
 
 def test_data_and_text_sizes_must_be_usable():
@@ -90,6 +105,36 @@ def test_quantizer_and_probability_values_must_be_valid():
         ("train", "nested_dropout", 1.1),
         ("train", "warmup_ratio", -0.1),
         ("train", "warmup_ratio", 1.1),
+    ):
+        _assert_semantic_config_error(section, field, value)
+    for field, value in (
+        ("commit_weight", -0.1),
+        ("entropy_weight", float("nan")),
+    ):
+        _assert_semantic_config_error("quantizer", field, value)
+
+
+def test_runtime_enums_and_objective_weights_must_be_valid():
+    for field, value in (
+        ("seed", -1),
+        ("device", "gpu"),
+        ("amp", "bf61"),
+    ):
+        _assert_top_level_config_error(field, value)
+
+    for section, field, value in (
+        ("data", "dataset", "mystery"),
+        ("data", "channels", 2),
+        ("text", "cache_dtype", "float8"),
+        ("loss", "disc_start", -1),
+        ("loss", "recon_l2", -0.1),
+        ("loss", "recon_lpips", float("nan")),
+        ("loss", "gan", -0.1),
+        ("loss", "lecam", float("inf")),
+        ("loss", "apr_l2", -0.1),
+        ("loss", "apr_lpips", float("nan")),
+        ("loss", "ntp", float("nan")),
+        ("vfm", "weight", -0.1),
     ):
         _assert_semantic_config_error(section, field, value)
 
@@ -168,7 +213,12 @@ def test_cache_configs_require_immutable_revisions():
 def test_imagewoof_configs_pin_verified_external_commits():
     tiny = load_config("configs/tiny.yaml")
     assert tiny.text.model_name == "__tiny__"
-    for path in ("configs/imagewoof_64.yaml", "configs/imagewoof_256.yaml"):
+    for path in (
+        "configs/imagewoof_64.yaml",
+        "configs/imagewoof_256.yaml",
+        "configs/imagewoof_256_e2e_ibq.yaml",
+        "configs/imagewoof_256_e2e_fsq.yaml",
+    ):
         cfg = load_config(path)
         assert cfg.text.revision == MODEL_REVISION
         assert cfg.data.revision == DATASET_REVISION

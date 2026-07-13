@@ -1,0 +1,96 @@
+# End-to-end 256px research configuration for a 24GB GPU.
+#
+# Stage A stabilizes the trainable encoder/decoder in continuous space with the
+# crispness probe. Stage B initializes those weights here, introduces FSQ, and
+# jointly trains encoder + quantizer + decoder + caption AR + APR. No image
+# component is frozen.
+#
+# See docs/crispness-diagnosis.md for the preflight gates and handoff command.
+run_name: imagegen-imagewoof-256-e2e-fsq
+seed: 42
+device: auto
+amp: auto
+
+data:
+  dataset: hf_image_caption
+  hf_name: tachytelicdetonation/imagewoof-gemma4-31b-captions-multires
+  hf_config: 320px
+  revision: d66fc7c245b81d11e525459b538e5929b9c383a7
+  train_split: train
+  val_split: validation
+  image_column: image
+  caption_column: caption
+  image_size: 256
+  channels: 3
+  batch_size: 4
+  num_workers: 8
+
+text:
+  model_name: Qwen/Qwen3.5-0.8B
+  revision: 2fc06364715b967f1860aea9cf38778875588b17
+  max_length: 128
+  freeze: true
+  trust_remote_code: false
+  save_encoder_state: false
+  cache_dataset: true
+  cache_dir: data/text_cache
+  cache_batch_size: 64
+  cache_dtype: float16
+
+tokenizer:
+  patch_size: 16
+  hidden_dim: 512
+  enc_layers: 8
+  dec_layers: 8
+  num_heads: 8
+  num_latent_tokens: 256
+  latent_dim: 64
+
+quantizer:
+  kind: fsq
+  codebook_size: 4096
+  fsq_levels: [4, 4, 4, 4, 4, 4]
+  temperature: 0.25
+  commit_weight: 0.0
+  entropy_weight: 0.0
+
+ar:
+  layers: 12
+  hidden_dim: 512
+  num_heads: 8
+  condition_dropout: 0.1
+
+vfm:
+  enabled: true
+  model: dinov2_vitl14
+  decoder_align_layer: 4
+  weight: 1.0
+
+loss:
+  recon_l2: 1.0
+  recon_lpips: 1.0
+  gan: 0.1
+  lecam: 0.05
+  apr_l2: 1.0
+  apr_lpips: 1.0
+  ntp: 0.1
+  disc_start: 1000
+  lpips_enabled: true
+
+train:
+  epochs: 200
+  lr: 1.0e-4
+  min_lr: 1.0e-6
+  beta1: 0.9
+  beta2_tokenizer: 0.999
+  beta2_ar: 0.95
+  disc_lr: 1.0e-4
+  ema_decay: 0.9999
+  nested_dropout: 0.5
+  warmup_ratio: 0.03
+  grad_accum: 16
+  grad_clip: 1.0
+  log_every: 10
+  sample_every: 100
+  ckpt_every: 250
+  out_dir: runs/imagewoof_256_e2e_fsq

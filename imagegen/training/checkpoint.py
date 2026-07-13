@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import tempfile
@@ -20,8 +21,39 @@ from ..config import Config
 
 
 TEXT_ENCODER_PREFIX = "ar.text.encoder."
+RECONSTRUCTION_PREFIXES = ("encoder.", "decoder.")
 FROZEN_CRITERION_PREFIXES = ("perceptual.lpips.", "vfm.vfm.")
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3
+
+
+@dataclass(frozen=True)
+class TrainingSchedule:
+    """Immutable optimizer horizon and its micro-batch budget."""
+
+    total_steps: int
+    total_microbatches: int
+    grad_accum: int
+
+    def __post_init__(self) -> None:
+        if self.total_steps <= 0:
+            raise ValueError("Training schedule total_steps must be positive")
+        if self.total_microbatches <= 0:
+            raise ValueError("Training schedule total_microbatches must be positive")
+        if self.grad_accum <= 0:
+            raise ValueError("Training schedule grad_accum must be positive")
+        if self.total_steps != math.ceil(self.total_microbatches / self.grad_accum):
+            raise ValueError(
+                "Training schedule total_steps must equal "
+                "ceil(total_microbatches / grad_accum)"
+            )
+
+    def microbatches_for_step(self, step: int) -> int:
+        if not 0 <= step < self.total_steps:
+            raise ValueError(
+                f"Training step {step} is outside schedule [0, {self.total_steps})"
+            )
+        remaining = self.total_microbatches - step * self.grad_accum
+        return min(self.grad_accum, remaining)
 
 
 @dataclass(frozen=True)
@@ -32,6 +64,7 @@ class ResumeMetadata:
     legacy: bool
     rng: dict[str, Any] | None
     data: dict[str, Any] | None
+    schedule: TrainingSchedule
 
 
 def omits_text_encoder(cfg: Config) -> bool:
@@ -86,6 +119,39 @@ def load_checkpoint_state(module: nn.Module, state: dict, cfg: Config):
         raise RuntimeError("Invalid checkpoint state (" + "; ".join(parts) + ")")
 
 
+def load_reconstruction_initialization(module: nn.Module, state: dict) -> None:
+    """Initialize exactly the trainable encoder/decoder from a probe checkpoint.
+
+    Quantizer and AR parameters deliberately remain freshly initialized so the
+    subsequent run can introduce discrete codes and optimize the complete model
+    end to end.  Exact key matching prevents a partial warm start from looking
+    successful after an architecture change.
+    """
+    expected = {
+        key
+        for key in module.state_dict()
+        if key.startswith(RECONSTRUCTION_PREFIXES)
+    }
+    reconstruction_state = {
+        key: value
+        for key, value in state.items()
+        if key.startswith(RECONSTRUCTION_PREFIXES)
+    }
+    provided = set(reconstruction_state)
+    missing_reconstruction = sorted(expected - provided)
+    extra_reconstruction = sorted(provided - expected)
+    if missing_reconstruction or extra_reconstruction:
+        parts = []
+        if missing_reconstruction:
+            parts.append(f"missing keys: {missing_reconstruction[:8]}")
+        if extra_reconstruction:
+            parts.append(f"unexpected keys: {extra_reconstruction[:8]}")
+        raise RuntimeError(
+            "Invalid reconstruction initialization (" + "; ".join(parts) + ")"
+        )
+    module.load_state_dict(reconstruction_state, strict=False)
+
+
 def _filtered_criterion_keys(module: nn.Module) -> set[str]:
     trainable = sorted(
         name
@@ -137,8 +203,14 @@ def load_criterion_checkpoint_state(module: nn.Module, state: dict) -> None:
         )
 
 
-def _config_identity(cfg: Config) -> dict[str, Any]:
+def _config_identity(
+    cfg: Config,
+    checkpoint_version: int = CHECKPOINT_VERSION,
+) -> dict[str, Any]:
     snapshot = asdict(cfg)
+    if checkpoint_version == 2:
+        snapshot["quantizer"].pop("kind")
+        snapshot["quantizer"].pop("fsq_levels")
     canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return {"snapshot": snapshot, "fingerprint": fingerprint}
@@ -220,18 +292,22 @@ def capture_training_metadata(
     *,
     next_step: int,
     cfg: Config,
+    schedule: TrainingSchedule,
     loader_generator: torch.Generator,
     epoch: int,
     batch_in_epoch: int,
     epoch_generator_state: torch.Tensor,
 ) -> dict[str, Any]:
     """Build versioned metadata where ``step`` is the next optimizer step."""
-    if next_step < 0 or epoch < 0 or batch_in_epoch < 0:
-        raise ValueError("Training step and data cursor must be non-negative")
+    if next_step < 0 or next_step > schedule.total_steps:
+        raise ValueError("Training step must be within the schedule horizon")
+    if epoch < 0 or batch_in_epoch < 0:
+        raise ValueError("Training data cursor must be non-negative")
     return {
         "checkpoint_version": CHECKPOINT_VERSION,
         "step": next_step,
         "config": _config_identity(cfg),
+        "schedule": asdict(schedule),
         "rng": capture_rng_state(),
         "data": {
             "epoch": epoch,
@@ -242,46 +318,108 @@ def capture_training_metadata(
     }
 
 
-def load_training_metadata(payload: dict[str, Any], cfg: Config) -> ResumeMetadata:
-    """Validate current metadata, or load legacy ``step`` verbatim.
-
-    Legacy periodic and final checkpoints used different save timing. There is
-    no reliable way to infer which kind a file is, so the stored step is used
-    explicitly as the next step and exact RNG/data continuation is unavailable.
-    """
-    if "checkpoint_version" not in payload:
-        if "step" not in payload:
-            raise RuntimeError("Legacy checkpoint is missing its step")
-        warnings.warn(
-            "Legacy checkpoint has ambiguous periodic/final step semantics; "
-            "using its stored step verbatim as the next optimizer step. Exact "
-            "RNG and data-cursor continuation is unavailable.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return ResumeMetadata(
-            next_step=int(payload["step"]), legacy=True, rng=None, data=None
-        )
-
-    version = int(payload["checkpoint_version"])
-    if version != CHECKPOINT_VERSION:
-        raise RuntimeError(
-            f"Unsupported checkpoint version {version}; expected {CHECKPOINT_VERSION}"
-        )
-    expected = _config_identity(cfg)
+def _validate_config_identity(
+    payload: dict[str, Any],
+    cfg: Config,
+    checkpoint_version: int = CHECKPOINT_VERSION,
+) -> None:
     saved_config = payload.get("config")
+    expected = _config_identity(cfg, checkpoint_version)
     if (
-        not isinstance(saved_config, dict)
+        (checkpoint_version == 2 and cfg.quantizer.kind != "ibq")
+        or not isinstance(saved_config, dict)
         or saved_config.get("fingerprint") != expected["fingerprint"]
     ):
         raise RuntimeError(
             "Checkpoint configuration fingerprint does not match the current config"
         )
+
+
+def _inexact_resume(
+    payload: dict[str, Any],
+    schedule: TrainingSchedule,
+    reason: str,
+) -> ResumeMetadata:
+    warnings.warn(
+        f"{reason} Exact schedule continuation is unavailable; using the current "
+        "resolved schedule because --allow-inexact-resume was supplied.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
     return ResumeMetadata(
         next_step=int(payload["step"]),
+        legacy=True,
+        rng=payload.get("rng"),
+        data=payload.get("data"),
+        schedule=schedule,
+    )
+
+
+def load_training_metadata(
+    payload: dict[str, Any],
+    cfg: Config,
+    expected_schedule: TrainingSchedule,
+    *,
+    allow_inexact: bool = False,
+) -> ResumeMetadata:
+    """Validate an exact schedule or explicitly opt into legacy continuation."""
+    if "step" not in payload:
+        raise RuntimeError("Checkpoint is missing its step")
+
+    version = payload.get("checkpoint_version")
+    if version is None:
+        if not allow_inexact:
+            raise RuntimeError(
+                "Legacy checkpoint has no schedule metadata; pass "
+                "--allow-inexact-resume to continue without exact schedule semantics"
+            )
+        return _inexact_resume(
+            payload,
+            expected_schedule,
+            "Legacy checkpoint has ambiguous step and data-cursor semantics.",
+        )
+
+    parsed_version = int(version)
+    if parsed_version == 2:
+        _validate_config_identity(payload, cfg, checkpoint_version=2)
+        if not allow_inexact:
+            raise RuntimeError(
+                "Checkpoint version 2 has no schedule metadata; pass "
+                "--allow-inexact-resume to continue without exact schedule semantics"
+            )
+        return _inexact_resume(
+            payload,
+            expected_schedule,
+            "Checkpoint version 2 predates persisted schedule metadata.",
+        )
+    if parsed_version != CHECKPOINT_VERSION:
+        raise RuntimeError(
+            f"Unsupported checkpoint version {parsed_version}; "
+            f"expected {CHECKPOINT_VERSION}"
+        )
+
+    _validate_config_identity(payload, cfg)
+    saved_schedule = payload.get("schedule")
+    if not isinstance(saved_schedule, dict):
+        raise RuntimeError("Checkpoint is missing valid schedule metadata")
+    try:
+        schedule = TrainingSchedule(**saved_schedule)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Checkpoint has invalid schedule metadata") from exc
+    if schedule != expected_schedule:
+        raise RuntimeError(
+            "Checkpoint schedule does not match the requested training horizon"
+        )
+
+    next_step = int(payload["step"])
+    if not 0 <= next_step <= schedule.total_steps:
+        raise RuntimeError("Checkpoint step is outside its training schedule")
+    return ResumeMetadata(
+        next_step=next_step,
         legacy=False,
         rng=payload["rng"],
         data=payload["data"],
+        schedule=schedule,
     )
 
 

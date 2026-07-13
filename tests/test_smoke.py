@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from imagegen.config import Config, load_config
 from imagegen.models import ImageGen
 from imagegen.models.ar import ARBlock
+from imagegen.models.quantizer import FSQQuantizer, IBQQuantizer
 from imagegen.objectives import Adversary, ImageGenCriterion
 from imagegen.training.checkpoint import checkpoint_state_dict, load_checkpoint_state
 from imagegen.training.ema import EMA
@@ -39,6 +40,7 @@ def tiny_config() -> Config:
 def test_forward_shapes_and_grads():
     cfg = tiny_config()
     model = ImageGen(cfg)
+    assert isinstance(model.quantizer, IBQQuantizer)
     x = torch.randn(4, 1, 32, 32)
     captions = ["small dog", "large dog", "dog outside", "dog portrait"]
 
@@ -78,6 +80,33 @@ def test_forward_shapes_and_grads():
     assert model.ar.tok_emb.weight.grad is not None
     assert model.ar.tok_emb.weight.grad.abs().sum() > 0
     print("forward/backward OK")
+
+
+def test_fsq_full_model_keeps_end_to_end_gradient_flow():
+    cfg = tiny_config()
+    cfg.quantizer.kind = "fsq"
+    cfg.quantizer.fsq_levels = [4, 4, 4]
+    cfg.quantizer.codebook_size = 64
+    model = ImageGen(cfg)
+    assert isinstance(model.quantizer, FSQQuantizer)
+    x = torch.randn(2, 1, 32, 32)
+
+    out = model(x, ["small dog", "large dog"], keep_tokens=5)
+    loss = (
+        out.pixels.recon.square().mean()
+        + out.pixels.apr.square().mean()
+        + out.reg_losses.ntp
+    )
+    loss.backward()
+
+    assert model.encoder.patchify.weight.grad is not None
+    assert model.encoder.patchify.weight.grad.abs().sum() > 0
+    assert model.quantizer.project_in.weight.grad is not None
+    assert model.quantizer.project_in.weight.grad.abs().sum() > 0
+    assert model.quantizer.project_out.weight.grad is not None
+    assert model.quantizer.project_out.weight.grad.abs().sum() > 0
+    assert model.ar.head.weight.grad is not None
+    assert model.ar.head.weight.grad.abs().sum() > 0
 
 
 def test_forward_under_bf16_autocast_with_empty_condition():

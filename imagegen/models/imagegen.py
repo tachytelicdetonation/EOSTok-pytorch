@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from ..config import Config
 from ..text import Condition
 from .ar import ARModel
-from .quantizer import IBQQuantizer
+from .quantizer import CodebookStatistics, FSQQuantizer, IBQQuantizer
 from .tokenizer import Decoder1D, Encoder1D
 
 
@@ -49,8 +49,10 @@ class Metrics:
     """Diagnostics — never part of the optimized objective."""
     ar_acc: torch.Tensor
     indices: torch.Tensor  # ground-truth code indices (B, L), for inspection/eval
-    codebook_ppl: torch.Tensor   # effective #codes used (exp of batch-usage entropy)
+    codebook_ppl: torch.Tensor  # effective hard codes selected this batch
+    codebook_soft_ppl: torch.Tensor  # exp entropy of mean soft assignments
     codebook_usage: torch.Tensor  # fraction of the codebook touched this batch
+    codebook_statistics: CodebookStatistics
 
 
 @dataclass
@@ -80,7 +82,19 @@ class ImageGen(nn.Module):
             d.image_size, t.patch_size, d.channels, t.hidden_dim,
             t.enc_layers, t.num_heads, t.num_latent_tokens, t.latent_dim,
         )
-        self.quantizer = IBQQuantizer(q.codebook_size, t.latent_dim, q.temperature)
+        self.quantizer: IBQQuantizer | FSQQuantizer
+        if q.kind == "fsq":
+            self.quantizer = FSQQuantizer(
+                t.latent_dim,
+                tuple(q.fsq_levels),
+                q.temperature,
+            )
+        else:
+            self.quantizer = IBQQuantizer(
+                q.codebook_size,
+                t.latent_dim,
+                q.temperature,
+            )
         align_layer = cfg.vfm.decoder_align_layer if cfg.vfm.enabled else None
         self.decoder = Decoder1D(
             d.image_size, t.patch_size, d.channels, t.hidden_dim,
@@ -139,7 +153,9 @@ class ImageGen(nn.Module):
                 ar_acc=ar_acc,
                 indices=indices,
                 codebook_ppl=quant["perplexity"],
+                codebook_soft_ppl=quant["soft_perplexity"],
                 codebook_usage=quant["usage"],
+                codebook_statistics=quant["statistics"],
             ),
         )
 

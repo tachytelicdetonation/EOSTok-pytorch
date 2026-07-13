@@ -5,6 +5,8 @@ Run:  python tests/test_training.py
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import random
 import subprocess
@@ -12,27 +14,73 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import yaml
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 
 from imagegen.config import Config
+from imagegen.data.loader import build_loader
 from imagegen.models.quantizer import IBQQuantizer
 from imagegen.training.checkpoint import (
+    TrainingSchedule,
     atomic_torch_save,
     capture_training_metadata,
     criterion_checkpoint_state_dict,
     load_criterion_checkpoint_state,
+    load_reconstruction_initialization,
     load_training_metadata,
     restore_data_iterator,
     restore_rng_state,
     start_data_iterator,
 )
-from imagegen.training.train_loop import validate_training_inputs
+from imagegen.training.ema import EMA
+from imagegen.training.train_loop import (
+    apply_optimizer_step,
+    resolve_training_schedule,
+    validate_training_inputs,
+)
+
+class _StochasticDataset(Dataset):
+    def __len__(self) -> int:
+        return 18
+
+    def __getitem__(self, index: int) -> tuple[int, torch.Tensor]:
+        return index, torch.rand(())
+
+
+def test_reconstruction_initialization_loads_only_encoder_and_decoder() -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = nn.Linear(3, 4)
+            self.decoder = nn.Linear(4, 3)
+            self.quantizer = nn.Linear(4, 4)
+            self.ar = nn.Linear(4, 5)
+
+    source = Model()
+    target = Model()
+    quantizer_before = target.quantizer.weight.detach().clone()
+    ar_before = target.ar.weight.detach().clone()
+
+    load_reconstruction_initialization(target, source.state_dict())
+
+    assert torch.equal(target.encoder.weight, source.encoder.weight)
+    assert torch.equal(target.decoder.weight, source.decoder.weight)
+    assert torch.equal(target.quantizer.weight, quantizer_before)
+    assert torch.equal(target.ar.weight, ar_before)
+
+    incomplete = {
+        key: value
+        for key, value in source.state_dict().items()
+        if key != "decoder.bias"
+    }
+    with pytest.raises(RuntimeError, match="missing keys"):
+        load_reconstruction_initialization(target, incomplete)
 
 
 def test_accumulated_entropy_matches_full_effective_batch() -> None:
@@ -188,6 +236,14 @@ def _shuffled_loader(
     )
 
 
+def _schedule(total_steps: int = 10, grad_accum: int = 1) -> TrainingSchedule:
+    return TrainingSchedule(
+        total_steps=total_steps,
+        total_microbatches=total_steps * grad_accum,
+        grad_accum=grad_accum,
+    )
+
+
 def test_checkpoint_after_update_resumes_at_the_next_optimizer_step() -> None:
     cfg = Config()
     generator = torch.Generator().manual_seed(13)
@@ -195,15 +251,17 @@ def test_checkpoint_after_update_resumes_at_the_next_optimizer_step() -> None:
     _, epoch_generator_state = start_data_iterator(loader, generator)
 
     # Optimizer update index 5 has completed, so the checkpoint's step is 6.
+    schedule = _schedule()
     payload = capture_training_metadata(
         next_step=6,
         cfg=cfg,
+        schedule=schedule,
         loader_generator=generator,
         epoch=0,
         batch_in_epoch=0,
         epoch_generator_state=epoch_generator_state,
     )
-    resumed = load_training_metadata(payload, cfg)
+    resumed = load_training_metadata(payload, cfg, schedule)
 
     assert payload["checkpoint_version"] >= 1
     assert payload["step"] == 6
@@ -211,6 +269,11 @@ def test_checkpoint_after_update_resumes_at_the_next_optimizer_step() -> None:
     assert resumed.legacy is False
     assert payload["config"]["snapshot"]["seed"] == cfg.seed
     assert payload["config"]["fingerprint"]
+    assert payload["schedule"] == {
+        "total_steps": 10,
+        "total_microbatches": 10,
+        "grad_accum": 1,
+    }
 
 
 def test_rng_and_data_cursor_round_trip() -> None:
@@ -223,9 +286,11 @@ def test_rng_and_data_cursor_round_trip() -> None:
     next(data_iter)
     next(data_iter)
 
+    schedule = _schedule()
     payload = capture_training_metadata(
         next_step=3,
         cfg=cfg,
+        schedule=schedule,
         loader_generator=generator,
         epoch=0,
         batch_in_epoch=2,
@@ -243,7 +308,7 @@ def test_rng_and_data_cursor_round_trip() -> None:
         assert not list(path.parent.glob(f".{path.name}.*.tmp"))
         loaded = torch.load(path, map_location="cpu", weights_only=True)
 
-    resumed = load_training_metadata(loaded, cfg)
+    resumed = load_training_metadata(loaded, cfg, schedule)
     assert resumed.data is not None
     resumed_generator = torch.Generator().manual_seed(999)
     resumed_loader = _shuffled_loader(resumed_generator)
@@ -262,44 +327,217 @@ def test_rng_and_data_cursor_round_trip() -> None:
 
 def test_multi_worker_cursor_reconstruction_is_deterministic() -> None:
     cfg = Config()
+    cfg.data.dataset = "random"
+    cfg.data.num_workers = 2
+    production_loader = build_loader(cfg.data)
+    assert production_loader.persistent_workers is False
+
     generator = torch.Generator().manual_seed(53)
-    loader = _shuffled_loader(generator, num_workers=2)
+    loader = DataLoader(
+        _StochasticDataset(),
+        batch_size=3,
+        shuffle=True,
+        num_workers=2,
+        generator=generator,
+    )
+
+    first_epoch, _ = start_data_iterator(loader, generator)
+    list(first_epoch)
     data_iter, epoch_generator_state = start_data_iterator(loader, generator)
     next(data_iter)
     next(data_iter)
+    schedule = _schedule()
     payload = capture_training_metadata(
         next_step=1,
         cfg=cfg,
+        schedule=schedule,
         loader_generator=generator,
-        epoch=0,
+        epoch=1,
         batch_in_epoch=2,
         epoch_generator_state=epoch_generator_state,
     )
-    expected = next(data_iter)[0]
+    expected = list(data_iter)
 
-    resumed = load_training_metadata(payload, cfg)
+    resumed = load_training_metadata(payload, cfg, schedule)
     assert resumed.data is not None
-    for seed in (101, 103):
-        resumed_generator = torch.Generator().manual_seed(seed)
-        resumed_iter = restore_data_iterator(
-            _shuffled_loader(resumed_generator, num_workers=2),
+    resumed_generator = torch.Generator().manual_seed(101)
+    resumed_loader = DataLoader(
+        _StochasticDataset(),
+        batch_size=3,
+        shuffle=True,
+        num_workers=2,
+        generator=resumed_generator,
+    )
+    actual = list(
+        restore_data_iterator(
+            resumed_loader,
             resumed_generator,
             resumed.data,
         )
-        assert torch.equal(next(resumed_iter)[0], expected)
+    )
+
+    assert len(actual) == len(expected)
+    for actual_batch, expected_batch in zip(actual, expected):
+        assert torch.equal(actual_batch[0], expected_batch[0])
+        assert torch.equal(actual_batch[1], expected_batch[1])
 
 
-def test_legacy_step_loads_without_guessing_old_save_timing() -> None:
+def test_legacy_resume_requires_an_explicit_inexact_override() -> None:
     cfg = Config()
+    schedule = _schedule()
+    with pytest.raises(RuntimeError, match="allow-inexact-resume"):
+        load_training_metadata({"step": 9}, cfg, schedule)
+
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
-        resumed = load_training_metadata({"step": 9}, cfg)
+        resumed = load_training_metadata(
+            {"step": 9}, cfg, schedule, allow_inexact=True
+        )
 
     assert resumed.next_step == 9
     assert resumed.legacy is True
     assert resumed.data is None
     assert resumed.rng is None
-    assert any("ambiguous" in str(item.message) for item in seen)
+    assert resumed.schedule == schedule
+    assert any(
+        "Exact schedule continuation is unavailable" in str(item.message)
+        for item in seen
+    )
+
+
+def test_version_two_resume_requires_an_explicit_inexact_override() -> None:
+    cfg = Config()
+    schedule = _schedule()
+    generator = torch.Generator().manual_seed(67)
+    loader = _shuffled_loader(generator)
+    _, epoch_generator_state = start_data_iterator(loader, generator)
+    payload = capture_training_metadata(
+        next_step=2,
+        cfg=cfg,
+        schedule=schedule,
+        loader_generator=generator,
+        epoch=0,
+        batch_in_epoch=0,
+        epoch_generator_state=epoch_generator_state,
+    )
+    snapshot = payload["config"]["snapshot"]
+    snapshot["quantizer"].pop("kind")
+    snapshot["quantizer"].pop("fsq_levels")
+    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    payload["config"]["fingerprint"] = hashlib.sha256(
+        canonical.encode("utf-8")
+    ).hexdigest()
+    payload["checkpoint_version"] = 2
+    payload.pop("schedule")
+
+    with pytest.raises(RuntimeError, match="allow-inexact-resume"):
+        load_training_metadata(payload, cfg, schedule)
+    with pytest.warns(RuntimeWarning, match="version 2"):
+        resumed = load_training_metadata(
+            payload, cfg, schedule, allow_inexact=True
+        )
+    assert resumed.legacy is True
+    assert resumed.data is payload["data"]
+
+    fsq_cfg = Config()
+    fsq_cfg.quantizer.kind = "fsq"
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        load_training_metadata(payload, fsq_cfg, schedule, allow_inexact=True)
+
+
+def test_schedule_mismatch_is_rejected_before_resume() -> None:
+    cfg = Config()
+    schedule = _schedule(total_steps=4, grad_accum=2)
+    generator = torch.Generator().manual_seed(71)
+    loader = _shuffled_loader(generator)
+    _, epoch_generator_state = start_data_iterator(loader, generator)
+    payload = capture_training_metadata(
+        next_step=2,
+        cfg=cfg,
+        schedule=schedule,
+        loader_generator=generator,
+        epoch=0,
+        batch_in_epoch=0,
+        epoch_generator_state=epoch_generator_state,
+    )
+    with pytest.raises(RuntimeError, match="schedule"):
+        load_training_metadata(
+            payload,
+            cfg,
+            _schedule(total_steps=5, grad_accum=2),
+        )
+
+
+def test_training_schedule_carries_partial_accumulation_across_epochs() -> None:
+    schedule = resolve_training_schedule(
+        loader_batches=5,
+        grad_accum=2,
+        epochs=1,
+        max_steps=None,
+    )
+    assert schedule.total_steps == 3
+    assert schedule.total_microbatches == 5
+    assert [
+        schedule.microbatches_for_step(step)
+        for step in range(schedule.total_steps)
+    ] == [2, 2, 1]
+
+    oversized = resolve_training_schedule(
+        loader_batches=3,
+        grad_accum=4,
+        epochs=1,
+        max_steps=None,
+    )
+    assert oversized.total_steps == 1
+    assert oversized.microbatches_for_step(0) == 3
+
+    overridden = resolve_training_schedule(
+        loader_batches=3,
+        grad_accum=4,
+        epochs=99,
+        max_steps=2,
+    )
+    assert overridden.total_steps == 2
+    assert overridden.total_microbatches == 8
+
+
+@pytest.mark.parametrize("bad_optimizer", ["generator", "discriminator"])
+def test_nonfinite_gradients_cannot_partially_update_optimizer_pair(
+    bad_optimizer: str,
+) -> None:
+    model = nn.Linear(1, 1, bias=False)
+    discriminator = nn.Linear(1, 1, bias=False)
+    opt_g = torch.optim.Adam(model.parameters(), lr=0.1)
+    opt_d = torch.optim.Adam(discriminator.parameters(), lr=0.1)
+    ema = EMA(model, decay=0.9)
+    ema_shadow = cast(nn.Linear, ema.shadow)
+
+    model.weight.grad = torch.ones_like(model.weight)
+    discriminator.weight.grad = torch.ones_like(discriminator.weight)
+    if bad_optimizer == "generator":
+        model.weight.grad.fill_(float("nan"))
+    else:
+        discriminator.weight.grad.fill_(float("nan"))
+
+    model_before = model.weight.detach().clone()
+    discriminator_before = discriminator.weight.detach().clone()
+    ema_before = ema_shadow.weight.detach().clone()
+    with pytest.raises(FloatingPointError, match=bad_optimizer):
+        apply_optimizer_step(
+            opt_g=opt_g,
+            opt_d=opt_d,
+            model=model,
+            ema=ema,
+            grad_clip=1.0,
+            step=3,
+            step_discriminator=True,
+        )
+
+    assert torch.equal(model.weight, model_before)
+    assert torch.equal(discriminator.weight, discriminator_before)
+    assert torch.equal(ema_shadow.weight, ema_before)
+    assert not opt_g.state
+    assert not opt_d.state
 
 
 def test_training_inputs_reject_empty_loader_and_nonpositive_accumulation() -> None:
@@ -374,7 +612,7 @@ def _write_tiny_training_config(path: Path, out_dir: Path) -> None:
         "train": {
             "epochs": 10,
             "lr": 0.001,
-            "min_lr": 0.001,
+            "min_lr": 0.0001,
             "ema_decay": 0.9,
             "nested_dropout": 0.5,
             "grad_accum": 2,
@@ -389,7 +627,10 @@ def _write_tiny_training_config(path: Path, out_dir: Path) -> None:
 
 
 def _run_tiny_training(
-    config: Path, max_steps: int, resume: Path | None = None
+    config: Path,
+    max_steps: int,
+    resume: Path | None = None,
+    stop_after: int | None = None,
 ) -> None:
     root = Path(__file__).resolve().parents[1]
     command = [
@@ -403,6 +644,8 @@ def _run_tiny_training(
         "--text-cache",
         "off",
     ]
+    if stop_after is not None:
+        command.extend(["--stop-after", str(stop_after)])
     if resume is not None:
         command.extend(["--resume", str(resume)])
     environment = dict(os.environ)
@@ -455,10 +698,16 @@ def test_interrupted_training_matches_uninterrupted_training() -> None:
         _write_tiny_training_config(resumed_config, resumed_out)
 
         _run_tiny_training(full_config, max_steps=4)
-        _run_tiny_training(resumed_config, max_steps=2)
+        _run_tiny_training(
+            resumed_config,
+            max_steps=4,
+            stop_after=2,
+        )
         resume_checkpoint = resumed_out / "last.ckpt"
         _run_tiny_training(
-            resumed_config, max_steps=4, resume=resume_checkpoint
+            resumed_config,
+            max_steps=4,
+            resume=resume_checkpoint,
         )
 
         full = torch.load(
@@ -479,6 +728,7 @@ def test_interrupted_training_matches_uninterrupted_training() -> None:
         "adversary",
         "data",
         "rng",
+        "schedule",
     ):
         _assert_nested_state_equal(full[key], resumed[key], key)
 
@@ -491,7 +741,10 @@ if __name__ == "__main__":
     test_checkpoint_after_update_resumes_at_the_next_optimizer_step()
     test_rng_and_data_cursor_round_trip()
     test_multi_worker_cursor_reconstruction_is_deterministic()
-    test_legacy_step_loads_without_guessing_old_save_timing()
+    test_legacy_resume_requires_an_explicit_inexact_override()
+    test_version_two_resume_requires_an_explicit_inexact_override()
+    test_schedule_mismatch_is_rejected_before_resume()
+    test_training_schedule_carries_partial_accumulation_across_epochs()
     test_training_inputs_reject_empty_loader_and_nonpositive_accumulation()
     test_interrupted_training_matches_uninterrupted_training()
     print("training lifecycle tests passed")

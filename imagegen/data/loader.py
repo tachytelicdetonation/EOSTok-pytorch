@@ -124,6 +124,5 @@ def build_loader(
         num_workers=cfg.num_workers,
         pin_memory=True,
         drop_last=train,
-        persistent_workers=cfg.num_workers > 0,
         collate_fn=_collate_encoded_text if text_cache is not None else None,
     )

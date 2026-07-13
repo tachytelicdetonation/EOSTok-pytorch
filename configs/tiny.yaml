@@ -5,7 +5,7 @@
 run_name: tiny
 seed: 42
 device: auto   # mps on Apple Silicon
-amp: off       # fp32 (MPS trains fp32 anyway)
+amp: "off"     # fp32 (MPS trains fp32 anyway); quote to avoid YAML bool coercion
 
 data:
   dataset: random        # synthetic; see imagegen/data/loader.py
