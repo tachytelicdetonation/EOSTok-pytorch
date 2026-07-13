@@ -14,6 +14,8 @@ reproduction export samples and use the ADM suite.
 from __future__ import annotations
 
 import argparse
+import json
+from dataclasses import asdict
 from pathlib import Path
 
 from torchvision.utils import save_image
@@ -21,7 +23,7 @@ from torchvision.utils import save_image
 from ..config import load_config
 from ..data import build_dataset, build_loader
 from ..training.train_loop import pick_device
-from .sample import _positive_int, load_ema_model
+from .sample import _non_negative_float, _positive_int, load_ema_model
 
 
 def _dump(loader, make_batch, out_dir: Path, target: int, progress: bool = False) -> int:
@@ -46,23 +48,54 @@ def _dump(loader, make_batch, out_dir: Path, target: int, progress: bool = False
 
 
 def _count_pngs(path: Path) -> int:
-    return len(list(path.glob("*.png"))) if path.exists() else 0
+    return sum(1 for _ in path.glob("*.png"))
 
 
-def _clear_pngs(path: Path):
-    if not path.exists():
-        return
+def _clear_pngs(path: Path) -> None:
     for file in path.glob("*.png"):
         file.unlink()
 
 
-def main():
+_REAL_CACHE_MANIFEST = "manifest.json"
+_REAL_CACHE_VERSION = 1
+
+
+def _real_cache_identity(cfg, target: int) -> dict:
+    return {
+        "version": _REAL_CACHE_VERSION,
+        "target": target,
+        "data": asdict(cfg.data),
+        "transform": "resize-shorter-center-crop-no-augmentation-normalize-half-v1",
+    }
+
+
+def _prepare_real_cache(path: Path, identity: dict) -> bool:
+    manifest_path = path / _REAL_CACHE_MANIFEST
+    try:
+        actual = json.loads(manifest_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        actual = None
+    if actual == identity and _count_pngs(path) == identity["target"]:
+        return True
+    _clear_pngs(path)
+    manifest_path.unlink(missing_ok=True)
+    return False
+
+
+def _write_real_cache_manifest(path: Path, identity: dict) -> None:
+    manifest_path = path / _REAL_CACHE_MANIFEST
+    temporary = manifest_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(identity, sort_keys=True, indent=2))
+    temporary.replace(manifest_path)
+
+
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--mode", choices=["recon", "gen"], required=True)
     ap.add_argument("--num", type=_positive_int, default=10000)
-    ap.add_argument("--cfg", type=float, default=1.0)
+    ap.add_argument("--cfg", type=_non_negative_float, default=1.0)
     ap.add_argument("--work-dir", default="fid_eval")
     args = ap.parse_args()
 
@@ -88,11 +121,19 @@ def main():
     fake_dir = work / f"fake_{args.mode}_{target_num}"
     fake_dir.mkdir(parents=True, exist_ok=True)
 
-    real_count = _count_pngs(real_dir)
-    if real_count < target_num:
+    identity = _real_cache_identity(cfg, target_num)
+    if _prepare_real_cache(real_dir, identity):
+        real_count = target_num
+    else:
         print("[imagegen] dumping real images...")
-        real_count = _dump(build_loader(cfg.data, train=False),
-                           lambda item: item[0], real_dir, target_num)
+        real_count = _dump(
+            build_loader(cfg.data, train=False),
+            lambda item: item[0],
+            real_dir,
+            target_num,
+        )
+        if real_count == target_num:
+            _write_real_cache_manifest(real_dir, identity)
     _clear_pngs(fake_dir)
 
     print(f"[imagegen] dumping {args.mode} images...")

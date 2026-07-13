@@ -45,6 +45,13 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be finite and at least 0")
+    return parsed
+
+
 def _unit_interval_float(value: str) -> float:
     parsed = float(value)
     if not math.isfinite(parsed) or not 0 <= parsed <= 1:
@@ -96,8 +103,12 @@ def main():
     ap.add_argument("--num", type=_positive_int, default=64)
     ap.add_argument("--batch-size", type=_positive_int, default=64)
     ap.add_argument("--temperature", type=_positive_float, default=1.0)
-    ap.add_argument("--cfg", type=float, default=1.0,
-                    help="CFG scale s (1.0 = no guidance, as in headline results)")
+    ap.add_argument(
+        "--cfg",
+        type=_non_negative_float,
+        default=1.0,
+        help="CFG scale s (finite and >=0; 1.0 = no guidance)",
+    )
     ap.add_argument(
         "--top-k", type=_non_negative_int, default=0,
         help="top-k code truncation (0 = off)",
@@ -111,12 +122,13 @@ def main():
     ap.add_argument("--prompts-file", default=None,
                     help="One caption prompt per line")
     args = ap.parse_args()
+    prompts = _read_prompts(args)
 
     cfg = load_config(args.config)
     device = pick_device(cfg.device)
     model = load_ema_model(cfg, args.ckpt, device)
 
-    prompts = _read_prompts(args)
+
     if args.out_dir:
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
