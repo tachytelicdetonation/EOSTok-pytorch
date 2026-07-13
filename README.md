@@ -12,7 +12,7 @@ The default target is 64x64 Imagewoof captions from
 | Component | Where |
 |---|---|
 | 1D ViT tokenizer with hybrid attention masks | `imagegen/models/tokenizer.py` |
-| IBQ quantizer with softmax-STE indices | `imagegen/models/quantizer.py` |
+| End-to-end IBQ and FSQ quantizers with soft-STE indices | `imagegen/models/quantizer.py` |
 | Prefix-conditioned AR image-token model | `imagegen/models/ar.py` |
 | Full ImageGen model and APR/NTP path | `imagegen/models/imagegen.py` |
 | Frozen Qwen text-prefix conditioner | `imagegen/text/conditioner.py` |
@@ -66,6 +66,21 @@ VFM alignment and GAN/adversary loss are disabled in the smoke-friendly 64px
 path and enabled by `configs/imagewoof_256.yaml`. The shipped adversary is a
 lightweight PatchGAN-style discriminator, not the paper's StyleGAN-T model.
 
+## Crispness workflow
+
+For 256px end-to-end training, use
+`configs/imagewoof_256_e2e_ibq.yaml` and the staged initialization documented in
+[`docs/crispness-diagnosis.md`](docs/crispness-diagnosis.md). The first stage
+stabilizes the trainable encoder/decoder in continuous space. The second stage
+introduces the discrete quantizer and jointly updates the encoder, quantizer,
+decoder, caption AR model, and APR path; no image component is frozen.
+`configs/imagewoof_256_e2e_fsq.yaml` is the matched end-to-end FSQ ablation.
+
+Training logs report effective-batch `cb_ppl` from combined hard selected-code
+counts and `cb_soft_ppl` from the combined soft assignment distribution across
+all accumulation microbatches. A large soft value with low hard perplexity is a
+collapse signal, not healthy codebook usage.
+
 ## Quickstart
 
 ```bash
@@ -87,6 +102,12 @@ With the default frozen encoder config, training also builds matching train and
 validation caption caches before the model is moved into the main training path.
 Use `--text-cache off` to keep the live encoder in memory, or
 `--rebuild-text-cache` to force cache regeneration after changing text settings.
+
+`--max-steps` defines the immutable learning-rate/checkpoint horizon. To pause a
+run early while preserving exact resume semantics, start it with the final
+`--max-steps` value and use `--stop-after N`; resume with the same configuration
+and horizon. Checkpoints without persisted schedule metadata require the
+explicit, inexact `--allow-inexact-resume` override.
 
 ## Verification
 
