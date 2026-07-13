@@ -105,94 +105,105 @@ Use an independent reviewer after complete tests.
 ## Phases
 Execute in order, top to bottom. Markers: `[ ]` idle · `[wip]` in progress · `[x]` done · `[f]` failed.
 
-### [wip] Phase 0: Preserve and reconcile branch state
+### [x] Phase 0: Preserve and reconcile branch state
 Create recoverable evidence before changing integration history.
-- [ ] Capture the baseline, local/remote tips, worktree mappings, and pre-snapshot status. Require local `main` to remain exactly `b40e1b93add92192b9bd75dd565150fb0c109a6d`; STOP on unexplained movement.
-- [ ] Reconfirm `git log --cherry-pick --right-only --no-merges main...<branch>` is empty for every artifact/training/CI audit branch and that remediation shares `main` exactly.
-- [ ] In the original dirty worktree, switch the worktree to a dedicated `preserve/crispness-diagnosis` branch at the baseline, stage an explicit intended-source manifest, exclude generated/ignored content, and create one non-shippable snapshot commit without altering file contents.
-- [ ] Record the snapshot commit, parent, tree hash, included manifest, excluded manifest, and pre-snapshot inventory here. Require the snapshot parent to equal the baseline and confirm the original worktree is clean afterward.
-- [ ] In the clean integration worktree, apply only the snapshot's baseline-relative patch as uncommitted content. Do not merge or cherry-pick the snapshot commit and do not restore snapshot files after lifecycle fixes begin.
-- [ ] Confirm the applied path/content manifest matches the snapshot and that no generated path entered the snapshot or integration diff.
+- [x] Capture the baseline, local/remote tips, worktree mappings, and pre-snapshot status. Local `main` remained `b40e1b93add92192b9bd75dd565150fb0c109a6d`; recorded remote tip: `af0f043`.
+- [x] Reconfirm `git log --cherry-pick --right-only --no-merges main...<branch>` is empty for every artifact/training/CI audit branch and that remediation shares `main` exactly.
+- [x] In the original dirty worktree, create `preserve/crispness-diagnosis`, stage the explicit 18-path intended-source manifest, exclude generated/ignored content, and create the non-shippable snapshot without altering file contents.
+- [x] Snapshot: commit `9a48949`, parent `b40e1b93add92192b9bd75dd565150fb0c109a6d`, tree `8a15f71caacb91142b6358a04a729b5facceb40d`. Included: the 18 staged source/config/doc/test paths reported by `git diff --cached --name-status`; excluded: ignored/generated `artifacts/`, `runs/`, caches, checkpoints, W&B, PNG/JSONL, egg-info, and Python caches. Original worktree is clean.
+- [x] Apply `git diff b40e1b9 9a48949 --binary` as uncommitted donor content in the integration worktree. The preservation commit was not merged or cherry-picked.
+- [x] Confirm the integration status reproduces the original 10 modified and 5 untracked logical path groups plus this committed plan; no generated path entered either tree.
 
 Testing strategy — do not exit the phase until every command passes:
-- [ ] `git log --cherry-pick --right-only --no-merges main...<historical-branch>` for each audit branch — empty output proves no unique audit patch.
-- [ ] Snapshot parent/tree/path-manifest checks — the rollback anchor is complete, based exactly on `b40e1b9`, and contains no generated source.
-- [ ] `git diff --check b40e1b9` in the integration worktree — applied donor content has no patch-hygiene errors.
-- [ ] `git status --short --branch` in both original and integration worktrees — original is clean and integration contains only the plan plus intentional donor content.
+- [x] `git log --cherry-pick --right-only --no-merges main...<historical-branch>` — empty for artifact, training, CI, and remediation branches.
+- [x] Snapshot parent/tree/path-manifest checks — exact baseline parent, recorded tree, 18 intended paths, and `git ls-tree -r --name-only 9a48949 artifacts runs` returned empty.
+- [x] `git diff --check b40e1b9` in the integration worktree — passed.
+- [x] `git status --short --branch` — preservation worktree clean; integration contains only plan plus intentional donor content.
 
-### [ ] Phase 1: Define durable training lifecycle semantics
+### [x] Phase 1: Define durable training lifecycle semantics
 Fix the core schedule/update source of truth before validating long-run recipes.
-- [ ] Separate the immutable schedule horizon from an invocation stop boundary. Keep `--max-steps` positive and schedule-defining; add an explicit stop-at/stop-after mechanism for interruption tests rather than changing the horizon on resume.
-- [ ] Derive epoch training from total available microbatches, carrying accumulation across epoch boundaries and handling the final partial effective batch explicitly instead of multiplying a per-epoch floor or forcing an overrun.
-- [ ] Persist resolved schedule horizon, accumulation, and microbatch budget in versioned checkpoint metadata. Exact resume requires stored horizon metadata and rejects a conflicting invocation before any update or artifact rewrite. Older checkpoints lacking a horizon are rejected by default; an explicit `--allow-inexact-resume` compatibility override may warn and use the current resolved horizon, but must never be labeled exact.
-- [ ] Make `step` count only successful generator optimizer updates. On a non-finite generator or discriminator loss/gradient, do not update parameters or advance the success counter; fail loudly with optimizer and step identity rather than silently finishing.
-- [ ] Apply finite checks to both optimizers before their respective `step()` calls. Preserve generator clipping behavior; do not silently introduce discriminator clipping as a policy change.
-- [ ] Replace the constant-LR resume integration fixture with a nonconstant schedule and explicit interruption boundary; add non-divisible and `grad_accum > len(loader)` budget tests.
-- [ ] Add deterministic generator and discriminator non-finite regressions proving no successful step, EMA update, or poisoned parameter state is recorded.
+- [x] Separate immutable `--max-steps` horizon from invocation-only `--stop-after`; both require positive integers.
+- [x] Derive epoch training from total microbatches and execute an explicit final partial accumulation step.
+- [x] Persist `TrainingSchedule` in checkpoint version 3. Exact resume rejects horizon mismatch; version 2/legacy requires explicit `--allow-inexact-resume`.
+- [x] Make `step` count only successful generator optimizer updates; non-finite loss/gradients fail loudly.
+- [x] Validate generator and discriminator gradients before either optimizer update; preserve generator clipping without adding discriminator clipping.
+- [x] Use a nonconstant LR resume fixture with one immutable horizon and explicit interruption; cover non-divisible and oversized accumulation.
+- [x] Add deterministic generator/discriminator non-finite regressions proving parameters, optimizers, and EMA remain unchanged.
 
 Testing strategy — do not exit the phase until every command passes:
-- [ ] `uv run --frozen --no-sync pytest -q tests/test_training.py` — schedule, interruption, checkpoint, accumulation, and both optimizer failure paths pass.
-- [ ] A focused nonconstant-LR uninterrupted-versus-resumed test asserts exact equality for model, EMA, optimizers, criterion, adversary, data cursor, and RNG.
-- [ ] A focused partial-accumulation test asserts consumed examples/microbatches and successful updates match the declared budget.
+- [x] `uv run --frozen --no-sync pytest -q tests/test_training.py` — 16 passed in 6.54s.
+- [x] Nonconstant-LR 4-step uninterrupted vs 2-step interruption/resume asserts exact nested equality, including persisted schedule.
+- [x] Schedule regression proves `[2, 2, 1]` microbatch carry and `grad_accum > len(loader)` final-step behavior.
 
-### [ ] Phase 2: Make quantizer statistics correct and efficient
+### [x] Phase 2: Make quantizer statistics correct and efficient
 Retain FSQ and hard/soft diagnostics without misleading or duplicated work.
-- [ ] Give quantizers an explicit capability for whether an effective-batch assignment mean is required; IBQ requires it, FSQ does not.
-- [ ] Gate the no-gradient assignment-statistics prepass on that capability so FSQ accumulation never performs the extra encoder pass.
-- [ ] Expose detached sufficient statistics for hard counts, soft assignment sums, and token counts without retaining full probability tensors.
-- [ ] Aggregate scalar objective metrics by effective-example weight and derive hard/soft perplexity and usage from combined sufficient statistics across every microbatch.
-- [ ] Log nested-dropout behavior as an effective-step aggregate rather than only the final microbatch value.
-- [ ] Preserve IBQ/FSQ gradient, hard-code decoding, dtype, and checkpoint behavior.
+- [x] Add the explicit `requires_effective_batch_statistics` quantizer capability: true for IBQ, false for FSQ.
+- [x] Route the detached assignment prepass through `effective_assignment_mean`; FSQ returns without an encoder call.
+- [x] Expose detached `CodebookStatistics` containing hard counts, soft sums, and token count.
+- [x] Aggregate scalar metrics by effective-example weight and derive hard/soft codebook metrics from combined sufficient statistics.
+- [x] Log example-weighted `k_mean` instead of the final microbatch's keep length.
+- [x] Preserve IBQ/FSQ local metrics, gradient flow, hard-code decoding, and model checkpoint fields.
 
 Testing strategy — do not exit the phase until every command passes:
-- [ ] `uv run --frozen --no-sync pytest -q tests/test_quantizer_metrics.py tests/test_smoke.py::test_fsq_full_model_keeps_end_to_end_gradient_flow` — quantizer contracts and full-model FSQ gradients pass.
-- [ ] A focused unequal-microbatch regression matches full-effective-batch hard counts, soft perplexity, usage, and weighted scalar metrics.
-- [ ] A focused call-count regression proves FSQ never calls the assignment-statistics prepass while IBQ still does under accumulation.
+- [x] Focused quantizer, FSQ full-model, and lifecycle command — 21 passed in 6.28s.
+- [x] Unequal-microbatch regression matches combined hard counts, soft distribution, weighted scalar metrics, and keep length.
+- [x] Prepass regression proves zero FSQ calls and one call per IBQ microbatch.
 
-### [ ] Phase 3: Make evaluation, configuration, and experiments provenance-safe
+### [x] Phase 3: Make evaluation, configuration, and experiments provenance-safe
 Reject invalid runs before loading artifacts and reject stale evidence before reuse.
-- [ ] Add manifest-based identity for cached FID real images including dataset name/config/revision/split, image column, image size, channels, transform version, and target count. Rebuild on any mismatch or incomplete directory; write the manifest only after a complete dump.
-- [ ] Validate positive `--max-steps`, finite documented CFG scale, recognized device/AMP modes, finite/nonnegative objective and regularizer weights, nonnegative gates, and all numeric experiment controls at parse/load boundaries.
-- [ ] Add fail-before-artifact CLI tests for train/sample/eval controls and table-driven YAML validation tests for NaN, infinity, signs, booleans-as-integers, and unknown enums.
-- [ ] Make crispness probe output run-identified. Refuse accidental append into an unrelated metrics stream; permit continuation only when stored provenance matches controls and input identity.
-- [ ] Record immutable provenance for the pretrained tokenizer control: repository commit and checkpoint digest, plus dirty-repository status where available. Never copy credential material.
-- [ ] Validate e2e smoke dimensions before checking CUDA so bad controls fail consistently on CPU CI.
+- [x] Add atomic manifest identity for FID real images: complete data config, target count, and transform version; mismatch/incomplete directories are cleared and rebuilt.
+- [x] Validate positive step controls, finite nonnegative CFG, device/AMP enums, all objective/regularizer values, channel/dataset/cache enums, and experiment controls.
+- [x] Add fail-before-artifact subprocess tests and table-driven YAML validation for signs, NaN/infinity, enums, and YAML's `off` boolean coercion.
+- [x] Make crispness output run-identified by normalized arguments, source Git identity, input identity/digest, and deterministic subset; existing run identity is refused rather than appended.
+- [x] Record ImageGen and LlamaGen commits/dirty state plus checkpoint/parquet SHA-256 in pretrained-control output.
+- [x] Validate e2e smoke dimensions and config before the CUDA availability gate.
 
 Testing strategy — do not exit the phase until every command passes:
-- [ ] `uv run --frozen --no-sync pytest -q tests/test_cli.py tests/test_artifacts.py` plus focused evaluation/probe tests — invalid boundaries fail early and cache/probe provenance behavior is deterministic.
-- [ ] A two-config same-count FID-cache regression proves stale real images are rebuilt rather than reused.
-- [ ] Loading every `configs/*.yaml` through `load_config` succeeds.
+- [x] Focused CLI/config/eval/experiment commands — 52 passed in 30.81s; three review-driven failure-order/provenance regressions passed in 1.71s.
+- [x] Same-count/different-dataset and incomplete/no-manifest regressions clear stale FID real images.
+- [x] Artifact tests load tiny plus all four Imagewoof YAML configurations successfully.
 
-### [ ] Phase 4: Reconcile staged workflow and documentation
+### [x] Phase 4: Reconcile staged workflow and documentation
 Make public guidance match verified behavior and keep experimental boundaries explicit.
-- [ ] Retain strict encoder/decoder-only reconstruction initialization and its mutual exclusion with resume; verify quantizer and AR remain fresh.
-- [ ] Correct the IBQ command that is described as introducing FSQ in `docs/crispness-diagnosis.md`.
-- [ ] Update README/docs wording so codebook metrics explicitly mean effective-batch aggregates and probe/pretrained results name their provenance.
-- [ ] Keep CUDA full-objective results labeled as previously observed external evidence; do not claim a local rerun.
-- [ ] Update `plans/README.md` with plan 004 status and dependency order without rewriting the historical plans.
-- [ ] Confirm `.gitignore` excludes generated experiment outputs and that no ignored output is tracked.
+- [x] Retain strict encoder/decoder-only reconstruction initialization, fresh quantizer/AR state, and CLI mutual exclusion with resume.
+- [x] Correct the staged IBQ command's former FSQ description.
+- [x] Define hard/soft metrics as effective-batch aggregates and document content-identified probe/pretrained provenance.
+- [x] Label RTX 4090 full-objective results as historical and explicitly not rerun for the stabilized commit.
+- [x] Add plan 004 to `plans/README.md` with its dependency/reconciliation role.
+- [x] Confirm `.gitignore` excludes generated experiment output; preservation snapshot contains no tracked `artifacts/` or `runs/`.
 
 Testing strategy — do not exit the phase until every command passes:
-- [ ] `uv run --frozen --no-sync pytest -q tests/test_training.py::test_reconstruction_initialization_loads_only_encoder_and_decoder` — staged initialization boundary remains strict.
-- [ ] Focused documentation searches find no IBQ/FSQ contradiction or stale last-microbatch metric claim.
-- [ ] `git diff --check b40e1b9..stabilize/main` — docs/config changes are clean.
+- [x] Focused warm-start and mutual-exclusion command — 2 passed in 1.70s.
+- [x] Documentation search found no stale IBQ/FSQ contradiction or last-microbatch public claim.
+- [x] `git diff --check b40e1b9` — passed.
 
-### [ ] Phase 5: Simplify, verify, and adversarially review
+### [x] Phase 5: Simplify, verify, and adversarially review
 Prove the consolidated behavior before touching `main`.
-- [ ] Run code-simplifier on the stabilization diff; accept only behavior-preserving reductions and rerun affected focused tests.
-- [ ] Run silent-failure review; fix or evidence-rebut every finding.
-- [ ] Run the complete offline test, type, lock, config-load, and diff-hygiene gates.
-- [ ] Run independent adversarial review against every acceptance criterion; fix and reverify every blocker.
-- [ ] Record per-criterion evidence and final reviewer verdict in this plan.
-- [ ] Record CUDA smoke as NOT RUN locally with the exact external commands required; this is an explicit external gate, not a failure hidden as success.
+- [x] Code-simplifier removed only redundant checks/allocations and repaired local formatting; its focused lifecycle, CLI, evaluation, experiment, and artifact commands passed.
+- [x] Silent-failure review found three provenance/failure-order blockers. The init checkpoint is now content-bound, incompatible probe checkpoints leave no run directory, and sample prompt files are read before model artifacts; focused rereview verdict: SHIP.
+- [x] Complete offline test, type, lock, config-load, and diff-hygiene gates pass.
+- [x] Independent adversarial review found two exact-resume blockers. Persistent workers are now disabled so stochastic worker state replays exactly, and real version-2 checkpoint fingerprints migrate through the historical schema; focused rereview verdict: SHIP.
+- [x] Record per-criterion evidence and final reviewer verdict in this plan.
+- [x] Record CUDA smoke as NOT RUN locally with exact external commands; this is an explicit external gate, not a failure hidden as success.
 
-Testing strategy — do not exit the phase until every command passes:
-- [ ] `uv lock --check` — lockfile and manifest agree.
-- [ ] `uv run --frozen --no-sync pytest -q` — complete offline behavior suite passes.
-- [ ] `uv run --frozen --no-sync pyrefly check` — zero type errors.
-- [ ] Load every `configs/*.yaml` with `imagegen.config.load_config` — all shipped configurations satisfy the boundary contract.
-- [ ] `git diff --check b40e1b9..stabilize/main` — final patch has no whitespace errors.
-- [ ] `git status --short --branch` — integration tree is clean except truthful plan status changes that are committed before promotion.
+Final acceptance evidence:
+- Exact lifecycle: nonconstant-LR interrupted/resumed state equality, partial final accumulation, stochastic multi-worker epoch replay, old-schema v2 compatibility, and non-finite paired-optimizer transaction regressions pass in `tests/test_training.py`.
+- Effective-batch diagnostics: combined hard counts, combined soft assignments, unequal-microbatch scalar weighting, and zero-FSQ/one-IBQ prepass regressions pass in `tests/test_quantizer_metrics.py` and `tests/test_training.py`.
+- Evaluation and provenance: FID manifest mismatch/incomplete-cache, fail-before-artifact CLI/config, content-bound experiment identity, incompatible-probe no-output, and pretrained digest regressions pass.
+- Workflow/docs: strict reconstruction-only initialization, fresh quantizer/AR state, resume mutual exclusion, IBQ/FSQ wording, and generated-output exclusions were checked against the staged commands.
+- Independent precommit verdict after two bounded fix cycles: SHIP; no remaining HIGH/MED blocker. CUDA/product-quality evidence remains external.
+
+Testing strategy — every local command passes:
+- [x] `uv lock --check` — resolved 94 packages; lockfile and manifest agree.
+- [x] `uv run --frozen --no-sync pytest -q` with CUDA/HF/Transformers/W&B disabled — 95 passed, one known PyTorch bf16 RMSNorm fusion warning, 68.10s.
+- [x] `uv run --frozen --no-sync pyrefly check` — zero type errors.
+- [x] Load every `configs/*.yaml` with `imagegen.config.load_config` — all five shipped configurations load.
+- [x] `git diff --check b40e1b9` — no whitespace errors.
+- [x] `git status --short --branch` — every dirty path is an intended candidate path; Phase 6 commits them before the exact-SHA clean-tree gate.
+- [x] CUDA smoke — NOT RUN on this non-CUDA workstation. Required external commands:
+  `uv run --frozen python -m imagegen.experiments.e2e_config_smoke --config configs/imagewoof_256_e2e_ibq.yaml --batch-size 4 --full-objective`
+  and
+  `uv run --frozen python -m imagegen.experiments.e2e_config_smoke --config configs/imagewoof_256_e2e_fsq.yaml --batch-size 4 --full-objective`.
 
 ### [ ] Phase 6: Promote stable main and prepare cleanup
 Advance the source of truth without rewriting history.

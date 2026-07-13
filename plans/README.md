@@ -1,4 +1,4 @@
-# ImageGen Audit Remediation Plans
+# ImageGen Engineering Plans
 
 Generated on 2026-07-09 against commit `4e3b5c6`. Executors work in isolated
 worktrees; the reviewer owns this index and integration.
@@ -10,17 +10,22 @@ worktrees; the reviewer owns this index and integration.
 | 001 | Make training accumulation and resume exact | P1 | L | - | DONE (reviewed at `084af91`) |
 | 002 | Pin and harden external artifacts | P1 | M | - | DONE (reviewed at `4d3c458`) |
 | 003 | Establish complete CI, validation, and operational docs | P1 | M | - | DONE (reviewed at `5b24016`) |
+| 004 | Consolidate and stabilize main | P1 | L | 001, 002, 003 | IN PROGRESS |
 
-The plans may execute in parallel because their source scopes do not overlap.
-After review, an integration executor will combine the approved commits and run
-the full suite. External GitHub repository rename/protection/settings remain a
-separate operator-approved action because they mutate the public remote.
+Plans 001–003 were implemented on sibling worktrees and their patch-equivalent
+changes are already present in local `main`. Plan 004 preserves the sole unique
+crispness-diagnosis work, corrects its shared lifecycle/evaluation seams, and
+promotes one verified mainline. Remote publication and branch/worktree deletion
+remain separately gated operations.
 
 ## Findings covered
 
 - Plan 001: faithful resume, accumulation-aware codebook entropy, lean checkpoints.
 - Plan 002: text/dataset/VFM revision identity, safe cache loading, text memory use.
 - Plan 003: CI coverage, CLI validation, CodeQL/Dependabot files, stale docs.
+- Plan 004: branch reconciliation, durable schedule/non-finite semantics,
+  effective-batch quantizer diagnostics, FSQ efficiency, FID/probe provenance,
+  complete boundary validation, and stable-main promotion.
 
 ## Findings considered and deferred
 
