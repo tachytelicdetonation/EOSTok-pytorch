@@ -1,5 +1,22 @@
 # ImageGen
 
+## Research status and results
+
+This repository has evolved from an EOSTok implementation into ImageGen. The
+supported path is caption-conditioned image generation; the unified text/image
+stream remains an offline prototype.
+
+The [crispness diagnosis](docs/crispness-diagnosis.md) documents a concrete failure:
+soft codebook perplexity appeared healthy while hard token assignments collapsed.
+Controlled tokenizer probes separated dataset quality, continuous reconstruction,
+and quantization. On the documented 128-image probes, staged continuous-to-IBQ
+training reached 20.44 dB PSNR, versus 12.90 dB for IBQ from scratch. These runs
+used different training schedules; they are diagnostic evidence, not a matched
+compute benchmark or a full-scale paper reproduction.
+
+Start with the 64px quickstart below, then follow the diagnosis for the 256px
+stabilization workflow. Architecture and verification entry points are listed below.
+
 ImageGen is a caption-conditioned autoregressive image-generation research
 project. It keeps an EOSTok-style end-to-end image-token training loop, but uses
 a frozen Qwen text encoder as prefix conditioning for the AR image-token model.
