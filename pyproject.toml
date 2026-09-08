@@ -5,7 +5,7 @@ description = "Caption-conditioned autoregressive image generation with an EOSTo
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "torch>=2.4",
+    "torch>=2.13.0",
     "torchvision>=0.19",
     "numpy",
     "pyyaml",
